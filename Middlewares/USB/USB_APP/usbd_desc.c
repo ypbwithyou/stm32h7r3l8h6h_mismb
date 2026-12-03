@@ -1,19 +1,19 @@
 /**
  ****************************************************************************************************
  * @file        usbd_conf.c
- * @author      ÕıµãÔ­×ÓÍÅ¶Ó(ALIENTEK)
+ * @author      æ­£ç‚¹åŸå­å›¢é˜Ÿ(ALIENTEK)
  * @version     V1.0
  * @date        2024-05-21
- * @brief       USBÉè±¸ÃèÊö·ûÅäÖÃÎÄ¼ş
- * @license     Copyright (c) 2020-2032, ¹ãÖİÊĞĞÇÒíµç×Ó¿Æ¼¼ÓĞÏŞ¹«Ë¾
+ * @brief       USBè®¾å¤‡æè¿°ç¬¦é…ç½®æ–‡ä»¶
+ * @license     Copyright (c) 2020-2032, å¹¿å·å¸‚æ˜Ÿç¿¼ç”µå­ç§‘æŠ€æœ‰é™å…¬å¸
  ****************************************************************************************************
  * @attention
  * 
- * ÊµÑéÆ½Ì¨:ÕıµãÔ­×Ó H7R3¿ª·¢°å
- * ÔÚÏßÊÓÆµ:www.yuanzige.com
- * ¼¼ÊõÂÛÌ³:www.openedv.com
- * ¹«Ë¾ÍøÖ·:www.alientek.com
- * ¹ºÂòµØÖ·:openedv.taobao.com
+ * å®éªŒå¹³å°:æ­£ç‚¹åŸå­ H7R3å¼€å‘æ¿
+ * åœ¨çº¿è§†é¢‘:www.yuanzige.com
+ * æŠ€æœ¯è®ºå›:www.openedv.com
+ * å…¬å¸ç½‘å€:www.alientek.com
+ * è´­ä¹°åœ°å€:openedv.taobao.com
  * 
  ****************************************************************************************************
  */
@@ -24,7 +24,7 @@
 #define USBD_VID                    0x0483
 #define USBD_LANGID_STRING          0x409
 //#define USBD_MANUFACTURER_STRING    "STMicroelectronics"
-#define USBD_PID                    0x5740
+#define USBD_PID                    0x5741
 //#define USBD_PRODUCT_STRING         "STM32 Virtual ComPort"
 #define USBD_CONFIGURATION_STRING   "CDC Config"
 #define USBD_INTERFACE_STRING       "CDC Interface"
@@ -32,7 +32,7 @@
 #define USBD_PRODUCT_STRING         "NTS-DAQ-H7R3"
 #define USBD_MANUFACTURER_STRING    "ALIENTEK-NTS"
 
-/* USBÃèÊö·û¶¨Òå */
+/* USBæè¿°ç¬¦å®šä¹‰ */
 __ALIGN_BEGIN uint8_t USBD_DeviceDesc[USB_LEN_DEV_DESC] __ALIGN_END = {
     0x12,                       /*bLength */
     USB_DESC_TYPE_DEVICE,       /*bDescriptorType*/
@@ -218,7 +218,7 @@ uint8_t * USBD_CDC_InterfaceStrDescriptor(USBD_SpeedTypeDef speed, uint16_t *len
     return USBD_StrDesc;
 }
 
-/* USB CDCÉè±¸ÃèÊö·û */
+/* USB CDCè®¾å¤‡æè¿°ç¬¦ */
 USBD_DescriptorsTypeDef CDC_Desc = {
     USBD_CDC_DeviceDescriptor,
     USBD_CDC_LangIDStrDescriptor,
