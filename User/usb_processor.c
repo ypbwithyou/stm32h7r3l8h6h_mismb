@@ -24,6 +24,27 @@
 #include "./BSP/RS485/rs485.h"
 #include "dataType.h"
 #include "bridge_config.h"
+#include <stdbool.h>
+
+/*
+ * The network profile contains local credentials and is intentionally not
+ * tracked. A credential-free fallback keeps the firmware buildable when the
+ * deployment-specific header is absent; in that case no provisioning request
+ * is generated.
+ */
+#if defined(__has_include)
+#if __has_include("link_config.local.h")
+#include "link_config.local.h"
+#define LINK_CONFIG_LOCAL_PROFILE_PRESENT 1
+#endif
+#endif
+#ifndef LINK_CONFIG_LOCAL_PROFILE_PRESENT
+#define LINK_CONFIG_LOCAL_PROFILE_PRESENT 0
+#define LINK_CONFIG_WIFI_SSID ""
+#define LINK_CONFIG_WIFI_PASSWORD ""
+#define LINK_CONFIG_SERVER_HOST "192.168.1.100"
+#define LINK_CONFIG_SERVER_PORT 12365
+#endif
 
 /*********************************************************************************/
 
@@ -58,6 +79,16 @@ static uint32_t USB_Zeroing_Reply(uint8_t *data_in, uint32_t data_len, FrameHead
 
 static uint32_t PackReplyWithoutDatas(uint32_t event_id);
 static uint32_t PackReplyWithoutDatasParam(uint32_t event_id, int32_t param0);
+static void USB_LinkConfig_Init(void);
+static void USB_LinkConfig_Process(void);
+static uint32_t USB_LinkConfig_Ack(uint8_t *data_in,
+                                 uint32_t data_len,
+                                 FrameHeadInfo *frame_head,
+                                 UserDataHeadInfo *user_head);
+static uint32_t USB_BridgeStatus_Update(uint8_t *data_in,
+                                        uint32_t data_len,
+                                        FrameHeadInfo *frame_head,
+                                        UserDataHeadInfo *user_head);
 
 /* 协议处理函数指针类型：
  * @param data_in: 解包后的用户数据
@@ -99,6 +130,8 @@ static const USB_ProtocoItems protocol_getdata[] =
         {DVS_FILE_CALIBRATION_WRITE, USB_CalibrationWrite},
 
         {DVS_INIT_ZEROING, USB_Zeroing_Reply},
+        {DVS_INIT_WIFI_CONNECT_OK, USB_LinkConfig_Ack},
+        {DVS_INIT_BRIDGE_STATUS, USB_BridgeStatus_Update},
 };
 
 /*********************************************************************************/
@@ -106,6 +139,39 @@ static const USB_ProtocoItems protocol_getdata[] =
 USBD_HandleTypeDef g_usbd_handle = {0};
 
 uint64_t g_reset_time = 0;
+
+#define LINK_CONFIG_RETRY_INTERVAL_MS       (2000U)
+#define LINK_CONFIG_ERROR_RETRY_INTERVAL_MS (5000U)
+#define BRIDGE_STATUS_TIMEOUT_MS            (6000U)
+#define LINK_CONFIG_PAYLOAD_FIXED_SIZE      (12U)
+#define LINK_CONFIG_PAYLOAD_CRC_SIZE        (4U)
+#define LINK_CONFIG_PAYLOAD_MAX_SIZE        \
+    (LINK_CONFIG_PAYLOAD_FIXED_SIZE +       \
+     LINK_CONFIG_SSID_MAX_LENGTH +          \
+     LINK_CONFIG_PASSWORD_MAX_LENGTH +      \
+     LINK_CONFIG_SERVER_HOST_MAX_LENGTH +   \
+     LINK_CONFIG_PAYLOAD_CRC_SIZE)
+
+typedef struct
+{
+    bool initialized;
+    bool enabled;
+    bool pending;
+    uint32_t transaction_id;
+    uint32_t next_attempt_tick;
+    uint32_t attempt_count;
+} USB_LinkConfigState;
+
+static USB_LinkConfigState g_link_config_state = {0};
+
+typedef struct
+{
+    bool valid;
+    uint32_t last_rx_tick;
+    BridgeStatusPayload payload;
+} USB_BridgeStatusState;
+
+static USB_BridgeStatusState g_bridge_status_state = {0};
 
 struct UserData *g_user_data;
 
@@ -405,6 +471,408 @@ static uint32_t PackReplyWithoutDatasParam(uint32_t event_id, int32_t param0)
     user_head.nParameters0 = param0;
     pack_data(NULL, 0, &user_head, &frame_head, &packet_len);
     return packet_len;
+}
+
+static void link_config_write_u16_le(uint8_t *destination, uint16_t value)
+{
+    destination[0] = (uint8_t)(value & 0xFFU);
+    destination[1] = (uint8_t)((value >> 8) & 0xFFU);
+}
+
+static void link_config_write_u32_le(uint8_t *destination, uint32_t value)
+{
+    destination[0] = (uint8_t)(value & 0xFFU);
+    destination[1] = (uint8_t)((value >> 8) & 0xFFU);
+    destination[2] = (uint8_t)((value >> 16) & 0xFFU);
+    destination[3] = (uint8_t)((value >> 24) & 0xFFU);
+}
+
+static bool link_config_text_is_valid(const char *text,
+                                      size_t max_length,
+                                      bool allow_empty,
+                                      size_t *length)
+{
+    size_t text_length = 0;
+
+    if (text == NULL)
+    {
+        return false;
+    }
+
+    while (text[text_length] != '\0')
+    {
+        const unsigned char character = (unsigned char)text[text_length];
+        if ((character == 0U) || (character < 0x20U) || (character == 0x7FU))
+        {
+            return false;
+        }
+        ++text_length;
+        if (text_length > max_length)
+        {
+            return false;
+        }
+    }
+
+    if (!allow_empty && (text_length == 0U))
+    {
+        return false;
+    }
+
+    if (length != NULL)
+    {
+        *length = text_length;
+    }
+    return true;
+}
+
+static uint32_t link_config_next_transaction_id(void)
+{
+    static uint32_t next_transaction_id;
+    static bool initialized;
+
+    if (!initialized)
+    {
+        /*
+         * Seed from the STM32 unique ID and the current boot tick so a
+         * STM32 reboot cannot reuse a transaction ID that the ESP32 already
+         * associated with an older configuration.
+         */
+        next_transaction_id = HAL_GetUIDw0() ^
+                             HAL_GetUIDw1() ^
+                             HAL_GetUIDw2() ^
+                             (HAL_GetTick() << 16);
+        next_transaction_id &= 0x7FFFFFFFU;
+        if (next_transaction_id == 0U)
+        {
+            next_transaction_id = 1U;
+        }
+        initialized = true;
+    }
+
+    const uint32_t transaction_id = next_transaction_id++;
+    if (next_transaction_id == 0U)
+    {
+        next_transaction_id = 1U;
+    }
+    return transaction_id;
+}
+
+static bool USB_LinkConfig_SendRequest(uint32_t transaction_id)
+{
+    const char *ssid = LINK_CONFIG_WIFI_SSID;
+    const char *password = LINK_CONFIG_WIFI_PASSWORD;
+    const char *server_host = LINK_CONFIG_SERVER_HOST;
+    const uint32_t configured_server_port = (uint32_t)LINK_CONFIG_SERVER_PORT;
+    uint16_t server_port;
+    size_t ssid_length = 0U;
+    size_t password_length = 0U;
+    size_t server_host_length = 0U;
+    uint8_t payload[LINK_CONFIG_PAYLOAD_MAX_SIZE];
+    size_t payload_length = 0U;
+    uint32_t crc32;
+
+    if (!link_config_text_is_valid(ssid,
+                                   LINK_CONFIG_SSID_MAX_LENGTH,
+                                   false,
+                                   &ssid_length) ||
+        !link_config_text_is_valid(password,
+                                   LINK_CONFIG_PASSWORD_MAX_LENGTH,
+                                   true,
+                                   &password_length) ||
+        !link_config_text_is_valid(server_host,
+                                   LINK_CONFIG_SERVER_HOST_MAX_LENGTH,
+                                   false,
+                                   &server_host_length) ||
+        (configured_server_port == 0U) ||
+        (configured_server_port > 65535U))
+    {
+        usb_printf("[LinkConfig] Invalid local network profile metadata\r\n");
+        return false;
+    }
+    server_port = (uint16_t)configured_server_port;
+
+    memset(payload, 0, sizeof(payload));
+    payload[0] = (uint8_t)LINK_CONFIG_PAYLOAD_VERSION;
+    payload[1] = (uint8_t)(LINK_CONFIG_FLAG_SSID |
+                            LINK_CONFIG_FLAG_PASSWORD |
+                            LINK_CONFIG_FLAG_SERVER_HOST |
+                            LINK_CONFIG_FLAG_SERVER_PORT);
+    link_config_write_u16_le(&payload[2], (uint16_t)ssid_length);
+    link_config_write_u16_le(&payload[4], (uint16_t)password_length);
+    link_config_write_u16_le(&payload[6], (uint16_t)server_host_length);
+    link_config_write_u16_le(&payload[8], server_port);
+    link_config_write_u16_le(&payload[10], 0U);
+
+    payload_length = LINK_CONFIG_PAYLOAD_FIXED_SIZE;
+    memcpy(&payload[payload_length], ssid, ssid_length);
+    payload_length += ssid_length;
+    memcpy(&payload[payload_length], password, password_length);
+    payload_length += password_length;
+    memcpy(&payload[payload_length], server_host, server_host_length);
+    payload_length += server_host_length;
+
+    if (payload_length > (sizeof(payload) - LINK_CONFIG_PAYLOAD_CRC_SIZE))
+    {
+        usb_printf("[LinkConfig] Local network profile is too large\r\n");
+        return false;
+    }
+
+    crc32 = make_crc32((unsigned char *)payload, (unsigned int)payload_length);
+    link_config_write_u32_le(&payload[payload_length], crc32);
+    payload_length += LINK_CONFIG_PAYLOAD_CRC_SIZE;
+
+    FrameHeadInfo frame_head = create_default_frame_head((uint16_t)transaction_id);
+    UserDataHeadInfo user_head = create_user_data_head(DVS_INIT_WIFI_CONNECT,
+                                                       SOURCE_TYPE_WITH_DATAS,
+                                                       DESTINATION_ARM_TO_ESP,
+                                                       (uint32_t)payload_length);
+    user_head.DataFlag = transaction_id;
+
+    uint32_t packet_length = 0U;
+    (void)pack_data(payload,
+                    (uint32_t)payload_length,
+                    &user_head,
+                    &frame_head,
+                    &packet_length);
+
+    /* Log metadata only: credential values must never reach the CDC log. */
+    usb_printf("[LinkConfig] Request tx=%lu flags=0x%02X ssid_len=%lu password_len=%lu host_len=%lu port=%lu bytes=%lu\r\n",
+               (unsigned long)transaction_id,
+               (unsigned int)payload[1],
+               (unsigned long)ssid_length,
+               (unsigned long)password_length,
+               (unsigned long)server_host_length,
+               (unsigned long)server_port,
+               (unsigned long)packet_length);
+    return true;
+}
+
+static uint32_t USB_LinkConfig_Ack(uint8_t *data_in,
+                                 uint32_t data_len,
+                                 FrameHeadInfo *frame_head,
+                                 UserDataHeadInfo *user_head)
+{
+    (void)data_in;
+    (void)frame_head;
+
+    if ((user_head == NULL) ||
+        (user_head->nIsValidFlag != USER_DATA_VALID_CHECK_FLAG) ||
+        (user_head->nDestinationID != DESTINATION_ESP_TO_ARM) ||
+        (user_head->nSourceType != SOURCE_TYPE_NO_DATA) ||
+        (data_len != 0U) || (user_head->nDataLength != 0))
+    {
+        return 0U;
+    }
+
+    if (!g_link_config_state.initialized ||
+        !g_link_config_state.pending ||
+        (user_head->DataFlag != g_link_config_state.transaction_id))
+    {
+        return 0U;
+    }
+
+    const uint32_t transaction_id = g_link_config_state.transaction_id;
+    const int32_t status = user_head->nParameters0;
+    const int32_t error_category = user_head->nParameters1;
+    g_link_config_state.pending = false;
+    g_link_config_state.attempt_count = 0U;
+
+    if (status == 0)
+    {
+        usb_printf("[LinkConfig] ACK tx=%lu status=0 category=%ld\r\n",
+                   (unsigned long)transaction_id,
+                   (long)error_category);
+        return 0U;
+    }
+
+    /*
+     * Decode/persistence failures are permanent for this exact payload;
+     * retrying them would loop forever. Transport/internal failures are
+     * transient and are retried with a new transaction id because the ESP32
+     * intentionally replays an ACK for a duplicate transaction id without
+     * reapplying it.
+     */
+    const bool permanent =
+        (error_category == LINK_CONFIG_ERROR_MALFORMED) ||
+        (error_category == LINK_CONFIG_ERROR_CRC) ||
+        (error_category == LINK_CONFIG_ERROR_INVALID_VALUE) ||
+        (error_category == LINK_CONFIG_ERROR_UNKNOWN_FLAGS);
+
+    if (permanent)
+    {
+        usb_printf("[LinkConfig] ACK tx=%lu status=%ld category=%ld; not retrying permanent error\r\n",
+                   (unsigned long)transaction_id,
+                   (long)status,
+                   (long)error_category);
+        g_link_config_state.pending = false;
+        g_link_config_state.transaction_id = 0U;
+        return 0U;
+    }
+
+    usb_printf("[LinkConfig] ACK tx=%lu status=%ld category=%ld; scheduling retry\r\n",
+               (unsigned long)transaction_id,
+               (long)status,
+               (long)error_category);
+    g_link_config_state.pending = true;
+    g_link_config_state.transaction_id = 0U;
+    g_link_config_state.next_attempt_tick =
+        HAL_GetTick() + LINK_CONFIG_ERROR_RETRY_INTERVAL_MS;
+    return 0U;
+}
+
+static uint32_t USB_BridgeStatus_Update(uint8_t *data_in,
+                                        uint32_t data_len,
+                                        FrameHeadInfo *frame_head,
+                                        UserDataHeadInfo *user_head)
+{
+    (void)frame_head;
+
+    if ((data_in == NULL) || (user_head == NULL) ||
+        (user_head->nIsValidFlag != USER_DATA_VALID_CHECK_FLAG) ||
+        (user_head->nDestinationID != DESTINATION_ESP_TO_ARM) ||
+        (user_head->nSourceType != SOURCE_TYPE_WITH_DATAS) ||
+        (data_len != (uint32_t)sizeof(BridgeStatusPayload)) ||
+        (user_head->nDataLength != (int32_t)sizeof(BridgeStatusPayload)))
+    {
+        return 0U;
+    }
+
+    BridgeStatusPayload status;
+    memcpy(&status, data_in, sizeof(status));
+    if ((status.wifi_connected < 0) || (status.wifi_connected > 1) ||
+        (status.tcp_connected < 0) || (status.tcp_connected > 1) ||
+        (status.tcp_connected > status.wifi_connected) ||
+        (status.bridge_version <= 0) ||
+        (status.reserved[0] != 0U) || (status.reserved[1] != 0U) ||
+        (status.reserved[2] != 0U) || (status.reserved[3] != 0U))
+    {
+        return 0U;
+    }
+
+    g_bridge_status_state.payload = status;
+    g_bridge_status_state.last_rx_tick = HAL_GetTick();
+    g_bridge_status_state.valid = true;
+
+    usb_printf("[BridgeStatus] wifi=%ld tcp=%ld ip=%u.%u.%u.%u version=%ld\r\n",
+               (long)status.wifi_connected,
+               (long)status.tcp_connected,
+               (unsigned int)status.ip[0],
+               (unsigned int)status.ip[1],
+               (unsigned int)status.ip[2],
+               (unsigned int)status.ip[3],
+               (long)status.bridge_version);
+    return 0U;
+}
+
+bool esp32_bridge_present(void)
+{
+    if (!g_bridge_status_state.valid)
+    {
+        return false;
+    }
+
+    const uint32_t elapsed = HAL_GetTick() - g_bridge_status_state.last_rx_tick;
+    return elapsed <= BRIDGE_STATUS_TIMEOUT_MS;
+}
+
+static void USB_LinkConfig_Init(void)
+{
+    if (g_link_config_state.initialized)
+    {
+        return;
+    }
+
+    memset(&g_link_config_state, 0, sizeof(g_link_config_state));
+    g_link_config_state.initialized = true;
+
+    if (!LINK_CONFIG_LOCAL_PROFILE_PRESENT)
+    {
+        usb_printf("[LinkConfig] Local network profile is not installed; provisioning disabled\r\n");
+        return;
+    }
+
+    size_t ssid_length = 0U;
+    size_t password_length = 0U;
+    size_t server_host_length = 0U;
+    const bool valid =
+        link_config_text_is_valid(LINK_CONFIG_WIFI_SSID,
+                                  LINK_CONFIG_SSID_MAX_LENGTH,
+                                  false,
+                                  &ssid_length) &&
+        link_config_text_is_valid(LINK_CONFIG_WIFI_PASSWORD,
+                                  LINK_CONFIG_PASSWORD_MAX_LENGTH,
+                                  true,
+                                  &password_length) &&
+        link_config_text_is_valid(LINK_CONFIG_SERVER_HOST,
+                                  LINK_CONFIG_SERVER_HOST_MAX_LENGTH,
+                                  false,
+                                  &server_host_length) &&
+        ((uint32_t)LINK_CONFIG_SERVER_PORT != 0U) &&
+        ((uint32_t)LINK_CONFIG_SERVER_PORT <= 65535U);
+
+    if (!valid)
+    {
+        usb_printf("[LinkConfig] Local network profile metadata is invalid; provisioning disabled\r\n");
+        return;
+    }
+
+    g_link_config_state.enabled = true;
+    g_link_config_state.pending = true;
+    g_link_config_state.transaction_id = 0U;
+    g_link_config_state.next_attempt_tick = HAL_GetTick();
+    g_link_config_state.attempt_count = 0U;
+}
+
+static void USB_LinkConfig_Process(void)
+{
+    USB_LinkConfig_Init();
+
+    if (!g_link_config_state.enabled || !g_link_config_state.pending)
+    {
+        return;
+    }
+
+    /*
+     * Never send the credential-bearing frame to an arbitrary CDC host.
+     * The ESP32 bridge identifies itself with a recent 0x104B heartbeat.
+     */
+    if (!esp32_bridge_present())
+    {
+        return;
+    }
+
+    /* pack_data() silently drops a transfer while USB is not configured.
+     * Keep the transaction pending and try again once CDC is ready. */
+    if (g_usbd_handle.dev_state != USBD_STATE_CONFIGURED)
+    {
+        return;
+    }
+
+    const uint32_t now = HAL_GetTick();
+    if ((int32_t)(now - g_link_config_state.next_attempt_tick) < 0)
+    {
+        return;
+    }
+
+    if (g_link_config_state.transaction_id == 0U)
+    {
+        g_link_config_state.transaction_id = link_config_next_transaction_id();
+    }
+
+    if (!USB_LinkConfig_SendRequest(g_link_config_state.transaction_id))
+    {
+        g_link_config_state.pending = false;
+        return;
+    }
+
+    ++g_link_config_state.attempt_count;
+    g_link_config_state.next_attempt_tick = now + LINK_CONFIG_RETRY_INTERVAL_MS;
+    if ((g_link_config_state.attempt_count % 10U) == 0U)
+    {
+        usb_printf("[LinkConfig] Waiting for ACK tx=%lu attempts=%lu\r\n",
+                   (unsigned long)g_link_config_state.transaction_id,
+                   (unsigned long)g_link_config_state.attempt_count);
+    }
 }
 
 static void fill_default_subdev_info(SubDevicelnfo *info)
@@ -1926,6 +2394,10 @@ void IdaProcessor(void)
     uint64_t time_n = 0;
     int32_t time_off = 0;
     uint32_t time_out = 0;
+
+    /* Runtime ESP32 network provisioning is independent of the normal
+     * detect/heartbeat schedule. */
+    USB_LinkConfig_Process();
 
     time_out = (g_IdaSystemStatus.st_dev_link.link_status == USB_CONNECTED) ? TIMEOUT_20000 : TIMEOUT_5000;
     time_n = dwt_get_us();

@@ -126,6 +126,55 @@ typedef struct
     char password[STR_32];
 } NetWifiCfgInfo;
 
+/*
+ * Runtime network configuration carried by DVS_INIT_WIFI_CONNECT.
+ * All multibyte fields are little endian. The fixed header is followed by
+ * raw SSID, password and server-host bytes (without NUL terminators), then a
+ * little-endian CRC-32/ISO-HDLC over every preceding payload byte.
+ */
+#define LINK_CONFIG_PAYLOAD_VERSION       (1U)
+#define LINK_CONFIG_FLAG_SSID             (0x01U)
+#define LINK_CONFIG_FLAG_PASSWORD         (0x02U)
+#define LINK_CONFIG_FLAG_SERVER_HOST      (0x04U)
+#define LINK_CONFIG_FLAG_SERVER_PORT      (0x08U)
+#define LINK_CONFIG_SSID_MAX_LENGTH       (32U)
+#define LINK_CONFIG_PASSWORD_MAX_LENGTH   (63U)
+#define LINK_CONFIG_SERVER_HOST_MAX_LENGTH (253U)
+
+typedef struct
+{
+    uint8_t version;
+    uint8_t flags;
+    uint16_t ssid_length;
+    uint16_t password_length;
+    uint16_t server_host_length;
+    uint16_t server_port;
+    uint16_t reserved;
+} LinkConfigPayloadHeader;
+
+/* ACK nParameters1 error categories shared with the ESP32 bridge. */
+enum LinkConfigErrorCategory
+{
+    LINK_CONFIG_ERROR_NONE = 0,
+    LINK_CONFIG_ERROR_MALFORMED = 1,
+    LINK_CONFIG_ERROR_CRC = 2,
+    LINK_CONFIG_ERROR_INVALID_VALUE = 3,
+    LINK_CONFIG_ERROR_UNKNOWN_FLAGS = 4,
+    LINK_CONFIG_ERROR_PERSISTENCE = 5,
+    LINK_CONFIG_ERROR_TRANSPORT = 6,
+    LINK_CONFIG_ERROR_INTERNAL = 7,
+};
+
+/* DVS_INIT_BRIDGE_STATUS payload (ESP32 -> STM32), 20 bytes on the wire. */
+typedef struct
+{
+    int32_t wifi_connected;
+    int32_t tcp_connected;
+    uint8_t ip[4];
+    uint8_t reserved[4];
+    int32_t bridge_version;
+} BridgeStatusPayload;
+
 typedef struct
 {
     uint32_t log_max;
@@ -204,6 +253,11 @@ enum EventsId
                                                       //    DVS_INIT_ARM_UPGRADE_PACK_OK        = (EVTSEG_INIT + 56),       // 0x38：MCU-->PC：
     DVS_INIT_READ_TEDSINFO = (EVTSEG_INIT + 71),      // 0x47：MCU<--PC：
     DVS_INIT_READ_TEDSINFO_OK = (EVTSEG_INIT + 72),   // 0x48：MCU-->PC：
+
+    /* ESP32 USB Host bridge control (uses the existing outer frame). */
+    DVS_INIT_WIFI_CONNECT = (EVTSEG_INIT + 0x45),    // 0x1045: STM32->ESP32 request
+    DVS_INIT_WIFI_CONNECT_OK = (EVTSEG_INIT + 0x46), // 0x1046: ESP32->STM32 acknowledgement
+    DVS_INIT_BRIDGE_STATUS = (EVTSEG_INIT + 0x4B),   // 0x104B: ESP32->STM32 heartbeat/status
 
     DVS_INIT_ZEROING = (EVTSEG_INIT + 73),
     DVS_INIT_ZEROING_OK = (EVTSEG_INIT + 74),
@@ -939,6 +993,8 @@ enum
     DESTINATION_PC_TO_DSP = 6,     // 6:PC to DSP
     DESTINATION_PC_TO_ARM = 7,     // 7:PC to ARM
     DESTINATION_PC_TO_ARM_DSP = 8, // 8:pc to dsp and arm
+    DESTINATION_ARM_TO_ESP = 9,    // 9: STM32 to ESP32 USB bridge
+    DESTINATION_ESP_TO_ARM = 10,   // 10: ESP32 USB bridge to STM32
 };
 enum
 {

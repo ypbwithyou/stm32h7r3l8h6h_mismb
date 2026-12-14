@@ -55,3 +55,6 @@ bin
 .kilo
 
 MiniSliceMIS3AModuleBlock/STM32L011F4U6TR/MDK-ARM/STM32L011F4U6TR
+
+# Local network profile delivered to the ESP32 USB bridge (contains secrets)
+/User/link_config.local.h
