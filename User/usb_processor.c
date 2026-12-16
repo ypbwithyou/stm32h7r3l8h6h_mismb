@@ -89,6 +89,15 @@ static uint32_t USB_BridgeStatus_Update(uint8_t *data_in,
                                         uint32_t data_len,
                                         FrameHeadInfo *frame_head,
                                         UserDataHeadInfo *user_head);
+static uint32_t USB_LinkCfg_Set(uint8_t *data_in,
+                                uint32_t data_len,
+                                FrameHeadInfo *frame_head,
+                                UserDataHeadInfo *user_head);
+static uint32_t USB_LinkCfg_Read(uint8_t *data_in,
+                                 uint32_t data_len,
+                                 FrameHeadInfo *frame_head,
+                                 UserDataHeadInfo *user_head);
+static void USB_LinkConfig_RequestProvision(void);
 
 /* 协议处理函数指针类型：
  * @param data_in: 解包后的用户数据
@@ -132,6 +141,8 @@ static const USB_ProtocoItems protocol_getdata[] =
         {DVS_INIT_ZEROING, USB_Zeroing_Reply},
         {DVS_INIT_WIFI_CONNECT_OK, USB_LinkConfig_Ack},
         {DVS_INIT_BRIDGE_STATUS, USB_BridgeStatus_Update},
+        {DVS_INIT_LINK_CFG_SET, USB_LinkCfg_Set},
+        {DVS_INIT_LINK_CFG_READ, USB_LinkCfg_Read},
 };
 
 /*********************************************************************************/
@@ -160,9 +171,38 @@ typedef struct
     uint32_t transaction_id;
     uint32_t next_attempt_tick;
     uint32_t attempt_count;
+    int32_t last_ack_status;
+    bool last_ack_valid;
 } USB_LinkConfigState;
 
 static USB_LinkConfigState g_link_config_state = {0};
+
+typedef struct
+{
+    bool valid; /* eMMC profile loaded (or accepted from PC command) */
+    char wifi_ssid[LINK_PC_CFG_SSID_LEN];
+    char wifi_password[LINK_PC_CFG_PASSWORD_LEN];
+    char server_host[LINK_PC_CFG_HOST_LEN];
+    uint16_t server_port;
+} USB_LinkProfile;
+
+/* The profile lives on the SRAMEX heap: the fixed RW_IRAM1 region is nearly
+ * full and this structure is only needed when provisioning is actually used.
+ * NULL means "not allocated" (fall back to the compile-time profile). */
+static USB_LinkProfile *s_link_profile = NULL;
+
+static USB_LinkProfile *usb_link_profile_get(void)
+{
+    if (s_link_profile == NULL)
+    {
+        s_link_profile = (USB_LinkProfile *)mymalloc(SRAMEX, sizeof(USB_LinkProfile));
+        if (s_link_profile != NULL)
+        {
+            memset(s_link_profile, 0, sizeof(*s_link_profile));
+        }
+    }
+    return s_link_profile;
+}
 
 typedef struct
 {
@@ -172,6 +212,131 @@ typedef struct
 } USB_BridgeStatusState;
 
 static USB_BridgeStatusState g_bridge_status_state = {0};
+
+/* ── Runtime link profile persisted on eMMC ("0:/LinkCfg.bin") ─────────────
+ * The PC writes the WiFi bridge profile through DVS_INIT_LINK_CFG_SET; the
+ * file is loaded at boot (before the first provisioning attempt) and wins
+ * over the compile-time link_config.local.h defaults. */
+
+#define LINK_CFG_BIN_PATH "0:/LinkCfg.bin"
+#define LINK_CFG_BIN_MAGIC (0x46434B4CUL) /* "LKCF" */
+#define LINK_CFG_BIN_VERSION (1U)
+
+static void copy_text_field(char *dst, uint32_t dst_size, const char *src, uint32_t src_size);
+
+typedef struct
+{
+    uint32_t magic;
+    uint16_t version;
+    uint16_t reserved;
+    uint32_t payload_len;
+    uint32_t payload_crc32;
+} LinkCfgBinHeader;
+
+static void usb_link_profile_from_macros(USB_LinkProfile *profile)
+{
+    memset(profile, 0, sizeof(*profile));
+    copy_text_field(profile->wifi_ssid, LINK_PC_CFG_SSID_LEN,
+                    LINK_CONFIG_WIFI_SSID, (uint32_t)strlen(LINK_CONFIG_WIFI_SSID));
+    copy_text_field(profile->wifi_password, LINK_PC_CFG_PASSWORD_LEN,
+                    LINK_CONFIG_WIFI_PASSWORD, (uint32_t)strlen(LINK_CONFIG_WIFI_PASSWORD));
+    copy_text_field(profile->server_host, LINK_PC_CFG_HOST_LEN,
+                    LINK_CONFIG_SERVER_HOST, (uint32_t)strlen(LINK_CONFIG_SERVER_HOST));
+    profile->server_port = (uint16_t)LINK_CONFIG_SERVER_PORT;
+    profile->valid = true;
+}
+
+static int8_t link_config_save_to_bin(const USB_LinkProfile *profile)
+{
+    FIL fil;
+    FRESULT res;
+    UINT bw = 0U;
+    LinkCfgBinHeader hdr;
+
+    if (profile == NULL)
+    {
+        return RET_ERROR;
+    }
+
+    hdr.magic = LINK_CFG_BIN_MAGIC;
+    hdr.version = LINK_CFG_BIN_VERSION;
+    hdr.reserved = 0U;
+    hdr.payload_len = (uint32_t)sizeof(*profile);
+    hdr.payload_crc32 = (uint32_t)make_crc32((unsigned char *)profile,
+                                             (unsigned int)sizeof(*profile));
+
+    res = f_open(&fil, LINK_CFG_BIN_PATH, FA_CREATE_ALWAYS | FA_WRITE);
+    if (res != FR_OK)
+    {
+        return RET_ERROR;
+    }
+
+    res = f_write(&fil, &hdr, sizeof(hdr), &bw);
+    if ((res == FR_OK) && (bw != (UINT)sizeof(hdr)))
+    {
+        res = FR_DISK_ERR;
+    }
+    if (res == FR_OK)
+    {
+        res = f_write(&fil, profile, sizeof(*profile), &bw);
+    }
+    if ((res == FR_OK) && (bw != (UINT)sizeof(*profile)))
+    {
+        res = FR_DISK_ERR;
+    }
+    if (res == FR_OK)
+    {
+        (void)f_sync(&fil);
+    }
+    (void)f_close(&fil);
+    return (res == FR_OK) ? RET_OK : RET_ERROR;
+}
+
+static int8_t link_config_load_from_bin(USB_LinkProfile *profile)
+{
+    FIL fil;
+    FRESULT res;
+    UINT br = 0U;
+    LinkCfgBinHeader hdr;
+
+    if (profile == NULL)
+    {
+        return RET_ERROR;
+    }
+
+    res = f_open(&fil, LINK_CFG_BIN_PATH, FA_READ);
+    if (res != FR_OK)
+    {
+        return RET_ERROR;
+    }
+
+    res = f_read(&fil, &hdr, sizeof(hdr), &br);
+    if ((res != FR_OK) || (br != (UINT)sizeof(hdr)))
+    {
+        (void)f_close(&fil);
+        return RET_ERROR;
+    }
+    if ((hdr.magic != LINK_CFG_BIN_MAGIC) ||
+        (hdr.version != LINK_CFG_BIN_VERSION) ||
+        (hdr.payload_len != (uint32_t)sizeof(*profile)))
+    {
+        (void)f_close(&fil);
+        return RET_ERROR;
+    }
+
+    res = f_read(&fil, profile, sizeof(*profile), &br);
+    (void)f_close(&fil);
+    if ((res != FR_OK) || (br != (UINT)sizeof(*profile)))
+    {
+        return RET_ERROR;
+    }
+    if ((uint32_t)make_crc32((unsigned char *)profile, (unsigned int)sizeof(*profile)) !=
+        hdr.payload_crc32)
+    {
+        return RET_ERROR;
+    }
+    return RET_OK;
+}
 
 struct UserData *g_user_data;
 
@@ -559,11 +724,26 @@ static uint32_t link_config_next_transaction_id(void)
 
 static bool USB_LinkConfig_SendRequest(uint32_t transaction_id)
 {
-    const char *ssid = LINK_CONFIG_WIFI_SSID;
-    const char *password = LINK_CONFIG_WIFI_PASSWORD;
-    const char *server_host = LINK_CONFIG_SERVER_HOST;
-    const uint32_t configured_server_port = (uint32_t)LINK_CONFIG_SERVER_PORT;
+    USB_LinkProfile profile;
+    const char *ssid;
+    const char *password;
+    const char *server_host;
+    uint32_t configured_server_port;
     uint16_t server_port;
+
+    const USB_LinkProfile *stored = usb_link_profile_get();
+    if ((stored != NULL) && stored->valid)
+    {
+        profile = *stored;
+    }
+    else
+    {
+        usb_link_profile_from_macros(&profile);
+    }
+    ssid = profile.wifi_ssid;
+    password = profile.wifi_password;
+    server_host = profile.server_host;
+    configured_server_port = profile.server_port;
     size_t ssid_length = 0U;
     size_t password_length = 0U;
     size_t server_host_length = 0U;
@@ -676,6 +856,8 @@ static uint32_t USB_LinkConfig_Ack(uint8_t *data_in,
     const int32_t error_category = user_head->nParameters1;
     g_link_config_state.pending = false;
     g_link_config_state.attempt_count = 0U;
+    g_link_config_state.last_ack_status = status;
+    g_link_config_state.last_ack_valid = true;
 
     if (status == 0)
     {
@@ -775,6 +957,178 @@ bool esp32_bridge_present(void)
     return elapsed <= BRIDGE_STATUS_TIMEOUT_MS;
 }
 
+/* ── PC link-configuration commands (0x10A5 set / 0x10A7 read) ─────────────
+ * The PC sends LinkPcCfgInfo; segments flagged *_valid==1 are validated,
+ * persisted to eMMC ("0:/LinkCfg.bin") and pushed to the ESP32 bridge via
+ * the existing 0x1045 provisioning state machine. */
+
+static uint32_t USB_LinkCfg_Set(uint8_t *data_in,
+                                uint32_t data_len,
+                                FrameHeadInfo *frame_head,
+                                UserDataHeadInfo *user_head)
+{
+    LinkPcCfgInfo cfg;
+    USB_LinkProfile next;
+    size_t text_len = 0U;
+    int32_t result = RET_OK;
+
+    (void)frame_head;
+
+    if ((data_in == NULL) || (user_head == NULL) ||
+        (user_head->nIsValidFlag != USER_DATA_VALID_CHECK_FLAG) ||
+        (user_head->nDestinationID != DESTINATION_PC_TO_ARM) ||
+        (data_len != (uint32_t)sizeof(LinkPcCfgInfo)) ||
+        (user_head->nDataLength != (int32_t)sizeof(LinkPcCfgInfo)))
+    {
+        return PackReplyWithoutDatasParam(DVS_INIT_LINK_CFG_SET_OK, -1);
+    }
+
+    memcpy(&cfg, data_in, sizeof(cfg));
+    cfg.wifi_ssid[LINK_PC_CFG_SSID_LEN - 1U] = '\0';
+    cfg.wifi_password[LINK_PC_CFG_PASSWORD_LEN - 1U] = '\0';
+    cfg.server_host[LINK_PC_CFG_HOST_LEN - 1U] = '\0';
+
+    /* Start from the currently effective profile so segments flagged 0 are
+     * preserved across the update. */
+    const USB_LinkProfile *current = usb_link_profile_get();
+    if ((current != NULL) && current->valid)
+    {
+        next = *current;
+    }
+    else
+    {
+        usb_link_profile_from_macros(&next);
+    }
+
+    if (cfg.wifi_valid == 1U)
+    {
+        if (!link_config_text_is_valid(cfg.wifi_ssid,
+                                       LINK_CONFIG_SSID_MAX_LENGTH,
+                                       false,
+                                       &text_len) ||
+            !link_config_text_is_valid(cfg.wifi_password,
+                                       LINK_CONFIG_PASSWORD_MAX_LENGTH,
+                                       true,
+                                       &text_len))
+        {
+            result = -1;
+        }
+        else
+        {
+            copy_text_field(next.wifi_ssid, LINK_PC_CFG_SSID_LEN,
+                            cfg.wifi_ssid, (uint32_t)text_len);
+            copy_text_field(next.wifi_password, LINK_PC_CFG_PASSWORD_LEN,
+                            cfg.wifi_password, (uint32_t)text_len);
+            next.valid = true;
+        }
+    }
+
+    if ((result == RET_OK) && (cfg.server_valid == 1U))
+    {
+        if (!link_config_text_is_valid(cfg.server_host,
+                                       LINK_CONFIG_SERVER_HOST_MAX_LENGTH,
+                                       false,
+                                       &text_len) ||
+            (cfg.server_port == 0U))
+        {
+            result = -1;
+        }
+        else
+        {
+            copy_text_field(next.server_host, LINK_PC_CFG_HOST_LEN,
+                            cfg.server_host, (uint32_t)text_len);
+            next.server_port = cfg.server_port;
+            next.valid = true;
+        }
+    }
+
+    if (result == RET_OK)
+    {
+        USB_LinkProfile *stored = usb_link_profile_get();
+        if ((stored == NULL) || (link_config_save_to_bin(&next) != RET_OK))
+        {
+            result = -2; /* persistence failed (heap or eMMC) */
+        }
+        else
+        {
+            *stored = next;
+            USB_LinkConfig_RequestProvision();
+            usb_printf("[LinkCfg] PC set: wifi=%u server=%u port=%u; saved\r\n",
+                       (unsigned int)cfg.wifi_valid,
+                       (unsigned int)cfg.server_valid,
+                       (unsigned int)cfg.server_port);
+        }
+    }
+
+    return PackReplyWithoutDatasParam(DVS_INIT_LINK_CFG_SET_OK, result);
+}
+
+static uint32_t USB_LinkCfg_Read(uint8_t *data_in,
+                                 uint32_t data_len,
+                                 FrameHeadInfo *frame_head,
+                                 UserDataHeadInfo *user_head)
+{
+    LinkPcCfgReadInfo reply;
+    USB_LinkProfile profile;
+    FrameHeadInfo reply_frame_head;
+    UserDataHeadInfo reply_user_head;
+    uint32_t packet_len = 0U;
+
+    (void)data_in;
+    (void)data_len;
+    (void)frame_head;
+    (void)user_head;
+
+    memset(&reply, 0, sizeof(reply));
+
+    const USB_LinkProfile *stored = usb_link_profile_get();
+    if ((stored != NULL) && stored->valid)
+    {
+        profile = *stored;
+    }
+    else
+    {
+        usb_link_profile_from_macros(&profile);
+    }
+    reply.cfg.wifi_valid = 1U;
+    copy_text_field(reply.cfg.wifi_ssid, LINK_PC_CFG_SSID_LEN,
+                    profile.wifi_ssid, LINK_PC_CFG_SSID_LEN - 1U);
+    copy_text_field(reply.cfg.wifi_password, LINK_PC_CFG_PASSWORD_LEN,
+                    profile.wifi_password, LINK_PC_CFG_PASSWORD_LEN - 1U);
+    reply.cfg.server_valid = 1U;
+    copy_text_field(reply.cfg.server_host, LINK_PC_CFG_HOST_LEN,
+                    profile.server_host, LINK_PC_CFG_HOST_LEN - 1U);
+    reply.cfg.server_port = profile.server_port;
+
+    reply.bridge_present = esp32_bridge_present() ? 1U : 0U;
+    if (g_bridge_status_state.valid)
+    {
+        reply.wifi_connected = (g_bridge_status_state.payload.wifi_connected > 0) ? 1U : 0U;
+        reply.tcp_connected = (g_bridge_status_state.payload.tcp_connected > 0) ? 1U : 0U;
+        memcpy(reply.bridge_ip, g_bridge_status_state.payload.ip, sizeof(reply.bridge_ip));
+    }
+    else
+    {
+        reply.wifi_connected = 0U;
+        reply.tcp_connected = 0U;
+    }
+    reply.last_ack_status = g_link_config_state.last_ack_valid
+                                ? g_link_config_state.last_ack_status
+                                : LINK_PC_CFG_ACK_NONE;
+
+    reply_frame_head = create_default_frame_head(0);
+    reply_user_head = create_user_data_head(DVS_INIT_LINK_CFG_READ_OK,
+                                            SOURCE_TYPE_WITH_DATAS,
+                                            DESTINATION_ARM_TO_PC,
+                                            (int32_t)sizeof(reply));
+    pack_data((const uint8_t *)&reply,
+              (uint32_t)sizeof(reply),
+              &reply_user_head,
+              &reply_frame_head,
+              &packet_len);
+    return packet_len;
+}
+
 static void USB_LinkConfig_Init(void)
 {
     if (g_link_config_state.initialized)
@@ -785,38 +1139,90 @@ static void USB_LinkConfig_Init(void)
     memset(&g_link_config_state, 0, sizeof(g_link_config_state));
     g_link_config_state.initialized = true;
 
-    if (!LINK_CONFIG_LOCAL_PROFILE_PRESENT)
+    /* eMMC persisted profile wins over the compile-time default profile. */
+    USB_LinkProfile *profile = usb_link_profile_get();
+    USB_LinkProfile loaded;
+    if ((profile != NULL) && (link_config_load_from_bin(&loaded) == RET_OK))
     {
-        usb_printf("[LinkConfig] Local network profile is not installed; provisioning disabled\r\n");
-        return;
+        *profile = loaded;
+        usb_printf("[LinkConfig] Runtime profile loaded from %s\r\n", LINK_CFG_BIN_PATH);
     }
 
-    size_t ssid_length = 0U;
-    size_t password_length = 0U;
-    size_t server_host_length = 0U;
-    const bool valid =
-        link_config_text_is_valid(LINK_CONFIG_WIFI_SSID,
-                                  LINK_CONFIG_SSID_MAX_LENGTH,
-                                  false,
-                                  &ssid_length) &&
-        link_config_text_is_valid(LINK_CONFIG_WIFI_PASSWORD,
-                                  LINK_CONFIG_PASSWORD_MAX_LENGTH,
-                                  true,
-                                  &password_length) &&
-        link_config_text_is_valid(LINK_CONFIG_SERVER_HOST,
-                                  LINK_CONFIG_SERVER_HOST_MAX_LENGTH,
-                                  false,
-                                  &server_host_length) &&
-        ((uint32_t)LINK_CONFIG_SERVER_PORT != 0U) &&
-        ((uint32_t)LINK_CONFIG_SERVER_PORT <= 65535U);
-
-    if (!valid)
+    bool have_profile = false;
+    if ((profile != NULL) && profile->valid)
     {
-        usb_printf("[LinkConfig] Local network profile metadata is invalid; provisioning disabled\r\n");
+        size_t ssid_length = 0U;
+        size_t password_length = 0U;
+        size_t server_host_length = 0U;
+        have_profile =
+            link_config_text_is_valid(profile->wifi_ssid,
+                                      LINK_CONFIG_SSID_MAX_LENGTH,
+                                      false,
+                                      &ssid_length) &&
+            link_config_text_is_valid(profile->wifi_password,
+                                      LINK_CONFIG_PASSWORD_MAX_LENGTH,
+                                      true,
+                                      &password_length) &&
+            link_config_text_is_valid(profile->server_host,
+                                      LINK_CONFIG_SERVER_HOST_MAX_LENGTH,
+                                      false,
+                                      &server_host_length) &&
+            (profile->server_port != 0U);
+        if (!have_profile)
+        {
+            usb_printf("[LinkConfig] Runtime profile is invalid; falling back\r\n");
+            profile->valid = false;
+        }
+    }
+
+    if (!have_profile && LINK_CONFIG_LOCAL_PROFILE_PRESENT)
+    {
+        size_t ssid_length = 0U;
+        size_t password_length = 0U;
+        size_t server_host_length = 0U;
+        have_profile =
+            link_config_text_is_valid(LINK_CONFIG_WIFI_SSID,
+                                      LINK_CONFIG_SSID_MAX_LENGTH,
+                                      false,
+                                      &ssid_length) &&
+            link_config_text_is_valid(LINK_CONFIG_WIFI_PASSWORD,
+                                      LINK_CONFIG_PASSWORD_MAX_LENGTH,
+                                      true,
+                                      &password_length) &&
+            link_config_text_is_valid(LINK_CONFIG_SERVER_HOST,
+                                      LINK_CONFIG_SERVER_HOST_MAX_LENGTH,
+                                      false,
+                                      &server_host_length) &&
+            ((uint32_t)LINK_CONFIG_SERVER_PORT != 0U) &&
+            ((uint32_t)LINK_CONFIG_SERVER_PORT <= 65535U);
+        if (!have_profile)
+        {
+            usb_printf("[LinkConfig] Local network profile metadata is invalid\r\n");
+        }
+    }
+
+    if (!have_profile)
+    {
+        usb_printf("[LinkConfig] No usable network profile; provisioning disabled\r\n");
         return;
     }
 
     g_link_config_state.enabled = true;
+    g_link_config_state.pending = true;
+    g_link_config_state.transaction_id = 0U;
+    g_link_config_state.next_attempt_tick = HAL_GetTick();
+    g_link_config_state.attempt_count = 0U;
+}
+
+/* Re-arm provisioning with the current profile (boot, or PC link-cfg set). */
+static void USB_LinkConfig_RequestProvision(void)
+{
+    USB_LinkConfig_Init();
+
+    if (!g_link_config_state.enabled)
+    {
+        g_link_config_state.enabled = true;
+    }
     g_link_config_state.pending = true;
     g_link_config_state.transaction_id = 0U;
     g_link_config_state.next_attempt_tick = HAL_GetTick();

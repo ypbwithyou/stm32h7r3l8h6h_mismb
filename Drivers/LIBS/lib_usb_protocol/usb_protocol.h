@@ -175,6 +175,41 @@ typedef struct
     int32_t bridge_version;
 } BridgeStatusPayload;
 
+/* PC <-> STM32 link configuration payloads (DVS_INIT_LINK_CFG_SET/_READ_OK).
+ * All strings are NUL-terminated; a segment is applied only when its
+ * *_valid flag equals 1 (0 keeps the previously stored value). */
+#define LINK_PC_CFG_SSID_LEN (LINK_CONFIG_SSID_MAX_LENGTH + 1U)     /* 33 */
+#define LINK_PC_CFG_PASSWORD_LEN (LINK_CONFIG_PASSWORD_MAX_LENGTH + 1U) /* 64 */
+#define LINK_PC_CFG_HOST_LEN (64U)
+
+typedef struct
+{
+    uint8_t wifi_valid;                            /* 1: apply WiFi segment   */
+    char wifi_ssid[LINK_PC_CFG_SSID_LEN];
+    char wifi_password[LINK_PC_CFG_PASSWORD_LEN];
+    uint8_t server_valid;                          /* 1: apply server segment */
+    char server_host[LINK_PC_CFG_HOST_LEN];
+    uint16_t server_port;                          /* 1..65535                */
+} LinkPcCfgInfo;                                   /* 165 bytes, pack(1)      */
+
+/* Latest 0x1046 acknowledgement status seen by the ARM; INT32_MIN means
+ * "no acknowledgement received yet". */
+#define LINK_PC_CFG_ACK_NONE (0x7FFFFFFF - 1) /* INT32_MAX - 1 sentinel */
+
+typedef struct
+{
+    LinkPcCfgInfo cfg;
+    uint8_t bridge_present;  /* esp32_bridge_present()                     */
+    uint8_t wifi_connected;  /* cached 0x104B heartbeat fields, -1 unknown */
+    uint8_t tcp_connected;
+    uint8_t bridge_ip[4];
+    int32_t last_ack_status;
+} LinkPcCfgReadInfo;         /* 176 bytes, pack(1)                         */
+
+/* Compile-time wire-size guards (portable negative-array trick). */
+typedef char link_pc_cfg_size_check[(sizeof(LinkPcCfgInfo) == 165U) ? 1 : -1];
+typedef char link_pc_cfg_read_size_check[(sizeof(LinkPcCfgReadInfo) == 176U) ? 1 : -1];
+
 typedef struct
 {
     uint32_t log_max;
@@ -258,6 +293,14 @@ enum EventsId
     DVS_INIT_WIFI_CONNECT = (EVTSEG_INIT + 0x45),    // 0x1045: STM32->ESP32 request
     DVS_INIT_WIFI_CONNECT_OK = (EVTSEG_INIT + 0x46), // 0x1046: ESP32->STM32 acknowledgement
     DVS_INIT_BRIDGE_STATUS = (EVTSEG_INIT + 0x4B),   // 0x104B: ESP32->STM32 heartbeat/status
+
+    /* PC <-> STM32 link configuration. Transported as ordinary PC<->ARM
+     * frames (destination 7); the ESP32 bridge only intercepts 0x1045 with
+     * destination 9, so these pass through untouched. */
+    DVS_INIT_LINK_CFG_SET = (EVTSEG_INIT + 0xA5),     // 0x10A5: PC->ARM configure & persist
+    DVS_INIT_LINK_CFG_SET_OK = (EVTSEG_INIT + 0xA6),  // 0x10A6: ARM->PC result in nParameters0
+    DVS_INIT_LINK_CFG_READ = (EVTSEG_INIT + 0xA7),    // 0x10A7: PC->ARM read back
+    DVS_INIT_LINK_CFG_READ_OK = (EVTSEG_INIT + 0xA8), // 0x10A8: ARM->PC profile + bridge status
 
     DVS_INIT_ZEROING = (EVTSEG_INIT + 73),
     DVS_INIT_ZEROING_OK = (EVTSEG_INIT + 74),
