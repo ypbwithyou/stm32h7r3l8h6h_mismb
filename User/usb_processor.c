@@ -969,7 +969,9 @@ static uint32_t USB_LinkCfg_Set(uint8_t *data_in,
 {
     LinkPcCfgInfo cfg;
     USB_LinkProfile next;
-    size_t text_len = 0U;
+    size_t ssid_len = 0U;
+    size_t pass_len = 0U;
+    size_t host_len = 0U;
     int32_t result = RET_OK;
 
     (void)frame_head;
@@ -1005,20 +1007,20 @@ static uint32_t USB_LinkCfg_Set(uint8_t *data_in,
         if (!link_config_text_is_valid(cfg.wifi_ssid,
                                        LINK_CONFIG_SSID_MAX_LENGTH,
                                        false,
-                                       &text_len) ||
+                                       &ssid_len) ||
             !link_config_text_is_valid(cfg.wifi_password,
                                        LINK_CONFIG_PASSWORD_MAX_LENGTH,
                                        true,
-                                       &text_len))
+                                       &pass_len))
         {
             result = -1;
         }
         else
         {
             copy_text_field(next.wifi_ssid, LINK_PC_CFG_SSID_LEN,
-                            cfg.wifi_ssid, (uint32_t)text_len);
+                            cfg.wifi_ssid, (uint32_t)ssid_len);
             copy_text_field(next.wifi_password, LINK_PC_CFG_PASSWORD_LEN,
-                            cfg.wifi_password, (uint32_t)text_len);
+                            cfg.wifi_password, (uint32_t)pass_len);
             next.valid = true;
         }
     }
@@ -1028,7 +1030,7 @@ static uint32_t USB_LinkCfg_Set(uint8_t *data_in,
         if (!link_config_text_is_valid(cfg.server_host,
                                        LINK_CONFIG_SERVER_HOST_MAX_LENGTH,
                                        false,
-                                       &text_len) ||
+                                       &host_len) ||
             (cfg.server_port == 0U))
         {
             result = -1;
@@ -1036,7 +1038,7 @@ static uint32_t USB_LinkCfg_Set(uint8_t *data_in,
         else
         {
             copy_text_field(next.server_host, LINK_PC_CFG_HOST_LEN,
-                            cfg.server_host, (uint32_t)text_len);
+                            cfg.server_host, (uint32_t)host_len);
             next.server_port = cfg.server_port;
             next.valid = true;
         }
@@ -1053,9 +1055,12 @@ static uint32_t USB_LinkCfg_Set(uint8_t *data_in,
         {
             *stored = next;
             USB_LinkConfig_RequestProvision();
-            usb_printf("[LinkCfg] PC set: wifi=%u server=%u port=%u; saved\r\n",
+            usb_printf("[LinkCfg] PC set: wifi=%u ssid='%s'(%lu) pass_len=%lu server=%u host='%s'(%lu) port=%u; saved\r\n",
                        (unsigned int)cfg.wifi_valid,
+                       next.wifi_ssid, (unsigned long)ssid_len,
+                       (unsigned long)pass_len,
                        (unsigned int)cfg.server_valid,
+                       next.server_host, (unsigned long)host_len,
                        (unsigned int)cfg.server_port);
         }
     }
