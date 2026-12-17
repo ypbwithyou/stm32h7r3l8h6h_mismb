@@ -2524,6 +2524,35 @@ static uint32_t download_send_with_data(uint32_t event_id,
     return packet_len;
 }
 
+/* 发送缓冲：文件作用域，首发与 ACK 超时重发共用（不新增 RAM 占用） */
+static uint8_t tx_buf[sizeof(SendRecordPackHead) + DOWNLOAD_PACK_SIZE_MAX]
+    __attribute__((aligned(4)));
+
+/* --------------------------------------------------------------------------
+ * ACK 停滞重传：停等协议下任何一帧丢失（数据包或 ACK，桥上偶发 ~0.01%/包）
+ * 都会让会话停在 active=2 永久等待（实测 37MB 处随机卡死）。
+ * 1.5s 未收到 ACK 即原包重发；PC 按 pack 序号组包，重复包幂等。
+ * 协议格式与包大小均不变，仅时序恢复。
+ * -------------------------------------------------------------------------- */
+#define DOWNLOAD_ACK_TIMEOUT_MS (1500U)
+static uint32_t g_download_last_len;
+static uint32_t g_download_last_tick;
+
+static void USB_DownloadPoll(void)
+{
+    if ((g_download_session.active == 2) && (g_download_last_len != 0U) &&
+        ((HAL_GetTick() - g_download_last_tick) > DOWNLOAD_ACK_TIMEOUT_MS))
+    {
+        (void)download_send_with_data(DVS_FILE_DOWNLOAD_DATA,
+                                      tx_buf,
+                                      g_download_last_len);
+        g_download_last_tick = HAL_GetTick();
+        usb_printf("[Download] ACK timeout, resend pack %lu (%lu bytes)\r\n",
+                   (unsigned long)(g_download_session.next_pack_index + 1U),
+                   (unsigned long)g_download_last_len);
+    }
+}
+
 /* 发送下一个数据包（内部调用） */
 static void download_send_next_pack(void)
 {
@@ -2553,16 +2582,16 @@ static void download_send_next_pack(void)
     pack_head.crc32 = download_crc32(g_download_buf, br);
     pack_head.reserved = 0;
 
-    /* 组合 pack_head + data 发送 */
-    // download_send_next_pack() 中，将栈变量改为静态或使用 g_download_buf 分段发送
-    static uint8_t tx_buf[sizeof(SendRecordPackHead) + DOWNLOAD_PACK_SIZE_MAX]
-        __attribute__((aligned(4)));
-
+    /* 组合 pack_head + data 发送（tx_buf 为文件作用域静态，见上文） */
     memcpy(tx_buf, &pack_head, sizeof(SendRecordPackHead));
     memcpy(tx_buf + sizeof(SendRecordPackHead), g_download_buf, br);
     uint32_t tx_len = sizeof(SendRecordPackHead) + br;
 
     download_send_with_data(DVS_FILE_DOWNLOAD_DATA, tx_buf, tx_len);
+
+    /* 记录本包长度/时刻用于 ACK 超时重发（内容已在 tx_buf 中，见 USB_DownloadPoll） */
+    g_download_last_len = tx_len;
+    g_download_last_tick = HAL_GetTick();
 
     g_download_session.bytes_sent += br;
     g_download_session.active = 2; /* 等待 ACK */
@@ -2836,6 +2865,9 @@ void IdaProcessor(void)
     /* Runtime ESP32 network provisioning is independent of the normal
      * detect/heartbeat schedule. */
     USB_LinkConfig_Process();
+
+    /* 下载 ACK 停滞重传（桥上偶发丢帧的自恢复） */
+    USB_DownloadPoll();
 
     time_out = (g_IdaSystemStatus.st_dev_link.link_status == USB_CONNECTED) ? TIMEOUT_20000 : TIMEOUT_5000;
     time_n = dwt_get_us();

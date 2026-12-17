@@ -27,7 +27,7 @@
 /* 缓冲区大小定义 */
 #define USBD_CDC_RX_BUF_SIZE        2000
 #define USBD_CDC_PRINTF_BUF_SIZE    200
-#define USBD_CDC_TX_TIMROUT         10
+#define USBD_CDC_TX_TIMROUT         200 /* 大帧经桥传输可达 15~30ms+主机轮询延迟，10ms 必超时导致发送缓冲被覆盖（CRC 错误根因） */
 
 /* 导出相关变量 */
 extern USBD_CDC_ItfTypeDef USBD_CDC_fops;
