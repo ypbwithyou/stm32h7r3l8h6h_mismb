@@ -97,6 +97,10 @@ static uint32_t USB_LinkCfg_Read(uint8_t *data_in,
                                  uint32_t data_len,
                                  FrameHeadInfo *frame_head,
                                  UserDataHeadInfo *user_head);
+static uint32_t USB_LinkCfg_Query(uint8_t *data_in,
+                                  uint32_t data_len,
+                                  FrameHeadInfo *frame_head,
+                                  UserDataHeadInfo *user_head);
 static void USB_LinkConfig_RequestProvision(void);
 
 /* 协议处理函数指针类型：
@@ -143,6 +147,7 @@ static const USB_ProtocoItems protocol_getdata[] =
         {DVS_INIT_BRIDGE_STATUS, USB_BridgeStatus_Update},
         {DVS_INIT_LINK_CFG_SET, USB_LinkCfg_Set},
         {DVS_INIT_LINK_CFG_READ, USB_LinkCfg_Read},
+        {DVS_INIT_LINK_CFG_QUERY, USB_LinkCfg_Query},
 };
 
 /*********************************************************************************/
@@ -173,6 +178,7 @@ typedef struct
     uint32_t attempt_count;
     int32_t last_ack_status;
     bool last_ack_valid;
+    uint32_t last_settle_tick; /* 最近一次 ACK 成功/启动时刻（周期重发用） */
 } USB_LinkConfigState;
 
 static USB_LinkConfigState g_link_config_state = {0};
@@ -861,6 +867,7 @@ static uint32_t USB_LinkConfig_Ack(uint8_t *data_in,
 
     if (status == 0)
     {
+        g_link_config_state.last_settle_tick = HAL_GetTick();
         usb_printf("[LinkConfig] ACK tx=%lu status=0 category=%ld\r\n",
                    (unsigned long)transaction_id,
                    (long)error_category);
@@ -957,10 +964,9 @@ bool esp32_bridge_present(void)
     return elapsed <= BRIDGE_STATUS_TIMEOUT_MS;
 }
 
-/* ── PC link-configuration commands (0x10A5 set / 0x10A7 read) ─────────────
- * The PC sends LinkPcCfgInfo; segments flagged *_valid==1 are validated,
- * persisted to eMMC ("0:/LinkCfg.bin") and pushed to the ESP32 bridge via
- * the existing 0x1045 provisioning state machine. */
+/* ── ESP32 配置查询（0x10A9）────────────────────────────────────────────
+ * ESP32 侧配置不持久化：其重启/未配置/连接失败时发送本查询，
+ * STM32 应答 = 重发 0x1045 配置帧（走既有 0x1045 状态机，带事务号/重试）。 */
 
 static uint32_t USB_LinkCfg_Set(uint8_t *data_in,
                                 uint32_t data_len,
@@ -1134,6 +1140,22 @@ static uint32_t USB_LinkCfg_Read(uint8_t *data_in,
     return packet_len;
 }
 
+/* ESP32 请求配置（0x10A9）：应答 = 重发 0x1045 配置帧（无独立应答帧） */
+static uint32_t USB_LinkCfg_Query(uint8_t *data_in,
+                                  uint32_t data_len,
+                                  FrameHeadInfo *frame_head,
+                                  UserDataHeadInfo *user_head)
+{
+    (void)data_in;
+    (void)data_len;
+    (void)frame_head;
+    (void)user_head;
+
+    usb_printf("[LinkCfg] ESP32 query; kicking provision\r\n");
+    USB_LinkConfig_RequestProvision();
+    return 0U;
+}
+
 static void USB_LinkConfig_Init(void)
 {
     if (g_link_config_state.initialized)
@@ -1238,7 +1260,12 @@ static void USB_LinkConfig_Process(void)
 {
     USB_LinkConfig_Init();
 
-    if (!g_link_config_state.enabled || !g_link_config_state.pending)
+    if (!g_link_config_state.enabled)
+    {
+        return;
+    }
+
+    if (!g_link_config_state.pending)
     {
         return;
     }

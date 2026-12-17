@@ -301,6 +301,8 @@ enum EventsId
     DVS_INIT_LINK_CFG_SET_OK = (EVTSEG_INIT + 0xA6),  // 0x10A6: ARM->PC result in nParameters0
     DVS_INIT_LINK_CFG_READ = (EVTSEG_INIT + 0xA7),    // 0x10A7: PC->ARM read back
     DVS_INIT_LINK_CFG_READ_OK = (EVTSEG_INIT + 0xA8), // 0x10A8: ARM->PC profile + bridge status
+    DVS_INIT_LINK_CFG_QUERY = (EVTSEG_INIT + 0xA9),   // 0x10A9: ESP32->ARM 请求配置（无载荷）
+                                                      //         ARM 应答 = 重发 0x1045 配置帧
 
     DVS_INIT_ZEROING = (EVTSEG_INIT + 73),
     DVS_INIT_ZEROING_OK = (EVTSEG_INIT + 74),
