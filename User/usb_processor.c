@@ -2478,12 +2478,13 @@ send_reply:
 /* 下载会话状态 */
 typedef struct
 {
-    uint8_t active; /* 0=空闲, 1=下载中, 2=等待ACK */
+    uint8_t active; /* 0=空闲, 1=窗口传输中, 2=全部已发出(末包无ACK)等STOP */
     uint32_t session_id;
     uint32_t total_size;
     uint32_t total_packs;
     uint32_t pack_size;       /* 实际每包大小 */
-    uint32_t next_pack_index; /* 下一个要发送的包序号 */
+    uint32_t next_pack_index; /* 下一个要发送的包序号(0基) */
+    uint32_t acked_index;     /* 已确认的最高包序号(0基); DOWNLOAD_ACK_NONE=尚无 */
     uint32_t bytes_sent;      /* 已发送字节数 */
     FIL fil;
     char file_path[256];
@@ -2529,78 +2530,192 @@ static uint8_t tx_buf[sizeof(SendRecordPackHead) + DOWNLOAD_PACK_SIZE_MAX]
     __attribute__((aligned(4)));
 
 /* --------------------------------------------------------------------------
- * ACK 停滞重传：停等协议下任何一帧丢失（数据包或 ACK，桥上偶发 ~0.01%/包）
- * 都会让会话停在 active=2 永久等待（实测 37MB 处随机卡死）。
- * 1.5s 未收到 ACK 即原包重发；PC 按 pack 序号组包，重复包幂等。
- * 协议格式与包大小均不变，仅时序恢复。
+ * 滑动窗口发送：连发 W 包再等 ACK，吞吐 = W×包/RTT（W=6 约 660KB/s，受 FS 线速封顶）。
+ * - 帧格式/包大小不变；ACK 取自 UserDataHeadInfo.nParameters1(packIndex,1基)/nParameters0(result)；
+ * - PC 对末包不回 ACK(直接 STOP)，故全部发出后转 active=2 等 STOP；
+ * - 1.5s 无 ACK 进展 → 重发窗口内全部未确认包；PC 按 currentPackAddr 写入，重复包幂等；
+ * - burst 期间的 ACK 由 ESP32 侧 SPSC 接收队列缓存(不丢)，窗口得以正常滑动。
  * -------------------------------------------------------------------------- */
+#define DOWNLOAD_WINDOW_PACKS   (6U)
 #define DOWNLOAD_ACK_TIMEOUT_MS (1500U)
-static uint32_t g_download_last_len;
-static uint32_t g_download_last_tick;
+#define DOWNLOAD_ACK_NONE       (0xFFFFFFFFU)
 
+static uint32_t g_download_last_progress_tick;
+static UINT g_download_prefetch_bytes;      /* eMMC 预读：把读延迟与在途传输重叠 */
+static uint32_t g_download_prefetch_index;
+static bool g_download_prefetch_valid;
+
+/* 组包并发送第 index0 包(0基) */
+static void download_tx_pack(uint32_t index0, const uint8_t *data, UINT len)
+{
+    SendRecordPackHead pack_head;
+    pack_head.totalPackNum = g_download_session.total_packs;
+    pack_head.currentPackIdx = index0 + 1U;                 /* 从1开始计数 */
+    pack_head.currentPackAddr = index0 * g_download_session.pack_size;
+    pack_head.packSize = len;
+    pack_head.crc32 = download_crc32(data, len);
+    pack_head.reserved = 0;
+
+    memcpy(tx_buf, &pack_head, sizeof(SendRecordPackHead));
+    memcpy(tx_buf + sizeof(SendRecordPackHead), data, len);
+    (void)download_send_with_data(DVS_FILE_DOWNLOAD_DATA, tx_buf,
+                                  sizeof(SendRecordPackHead) + len);
+    g_download_last_progress_tick = HAL_GetTick();
+}
+
+/* 预读下一包到 g_download_buf */
+static void download_prefetch_next(void)
+{
+    if (g_download_prefetch_valid || (g_download_session.active == 0U) ||
+        (g_download_session.next_pack_index >= g_download_session.total_packs))
+    {
+        return;
+    }
+    if (f_lseek(&g_download_session.fil,
+                (FSIZE_t)g_download_session.next_pack_index *
+                    g_download_session.pack_size) != FR_OK)
+    {
+        return;
+    }
+    UINT br = 0;
+    if (f_read(&g_download_session.fil, g_download_buf,
+               g_download_session.pack_size, &br) != FR_OK)
+    {
+        return;
+    }
+    g_download_prefetch_index = g_download_session.next_pack_index;
+    g_download_prefetch_bytes = br;
+    g_download_prefetch_valid = true;
+}
+
+/* ACK 停滞重发：1.5s 无进展则重发窗口内全部未确认包；末包发出后 3s 无 STOP 重发末包 */
 static void USB_DownloadPoll(void)
 {
-    if ((g_download_session.active == 2) && (g_download_last_len != 0U) &&
-        ((HAL_GetTick() - g_download_last_tick) > DOWNLOAD_ACK_TIMEOUT_MS))
+    if ((g_download_session.active == 1U) &&
+        (g_download_session.next_pack_index >
+         (g_download_session.acked_index + 1U)) &&
+        ((HAL_GetTick() - g_download_last_progress_tick) > DOWNLOAD_ACK_TIMEOUT_MS))
     {
-        (void)download_send_with_data(DVS_FILE_DOWNLOAD_DATA,
-                                      tx_buf,
-                                      g_download_last_len);
-        g_download_last_tick = HAL_GetTick();
-        usb_printf("[Download] ACK timeout, resend pack %lu (%lu bytes)\r\n",
-                   (unsigned long)(g_download_session.next_pack_index + 1U),
-                   (unsigned long)g_download_last_len);
+        const uint32_t first_unacked = g_download_session.acked_index + 1U;
+        usb_printf("[Download] ACK timeout, resend packs %lu..%lu\r\n",
+                   (unsigned long)(first_unacked + 1U),
+                   (unsigned long)g_download_session.next_pack_index);
+
+        g_download_prefetch_valid = false; /* g_download_buf 将被重读覆盖 */
+        for (uint32_t i = first_unacked; i < g_download_session.next_pack_index; ++i)
+        {
+            if (f_lseek(&g_download_session.fil,
+                        (FSIZE_t)i * g_download_session.pack_size) != FR_OK)
+            {
+                break;
+            }
+            UINT br = 0;
+            if (f_read(&g_download_session.fil, g_download_buf,
+                       g_download_session.pack_size, &br) != FR_OK)
+            {
+                break;
+            }
+            if (br == 0U)
+            {
+                break;
+            }
+            download_tx_pack(i, g_download_buf, br);
+        }
+        g_download_last_progress_tick = HAL_GetTick();
+    }
+
+    /* 末包无 ACK（PC 收完直接发 STOP）：全部发出后 3s 未收到 STOP，重发末包 */
+    if ((g_download_session.active == 2U) &&
+        (g_download_session.total_packs != 0U) &&
+        ((HAL_GetTick() - g_download_last_progress_tick) > 3000U))
+    {
+        const uint32_t last_index = g_download_session.total_packs - 1U;
+        usb_printf("[Download] STOP timeout, resend last pack %lu\r\n",
+                   (unsigned long)g_download_session.total_packs);
+        if (f_lseek(&g_download_session.fil,
+                    (FSIZE_t)last_index * g_download_session.pack_size) == FR_OK)
+        {
+            UINT br = 0;
+            if ((f_read(&g_download_session.fil, g_download_buf,
+                        g_download_session.pack_size, &br) == FR_OK) && (br != 0U))
+            {
+                download_tx_pack(last_index, g_download_buf, br);
+            }
+        }
     }
 }
 
-/* 发送下一个数据包（内部调用） */
-static void download_send_next_pack(void)
+/* 窗口泵：窗口有空位且还有未发包就继续发 */
+static void download_window_pump(void)
 {
-    if (!g_download_session.active)
-        return;
-
-    UINT br = 0;
-    FRESULT fres = f_read(&g_download_session.fil,
-                          g_download_buf,
-                          g_download_session.pack_size,
-                          &br);
-    if (fres != FR_OK || br == 0)
+    while ((g_download_session.active == 1U) &&
+           (g_download_session.next_pack_index < g_download_session.total_packs) &&
+           ((g_download_session.next_pack_index -
+             (g_download_session.acked_index + 1U)) < DOWNLOAD_WINDOW_PACKS))
     {
-        usb_printf("[Download] f_read failed: res=%d br=%u\r\n", fres, br);
-        /* 读取出错，关闭文件 */
-        f_close(&g_download_session.fil);
-        memset(&g_download_session, 0, sizeof(g_download_session));
-        return;
+        const uint32_t index0 = g_download_session.next_pack_index;
+        UINT br = 0;
+
+        if (g_download_prefetch_valid && (g_download_prefetch_index == index0))
+        {
+            /* 命中预读（数据已在 g_download_buf） */
+            br = g_download_prefetch_bytes;
+            g_download_prefetch_valid = false;
+        }
+        else
+        {
+            if (f_lseek(&g_download_session.fil,
+                        (FSIZE_t)index0 * g_download_session.pack_size) != FR_OK)
+            {
+                usb_printf("[Download] f_lseek failed: pack=%lu\r\n",
+                           (unsigned long)index0);
+                f_close(&g_download_session.fil);
+                memset(&g_download_session, 0, sizeof(g_download_session));
+                return;
+            }
+            if (f_read(&g_download_session.fil, g_download_buf,
+                       g_download_session.pack_size, &br) != FR_OK)
+            {
+                usb_printf("[Download] f_read failed: pack=%lu\r\n",
+                           (unsigned long)index0);
+                f_close(&g_download_session.fil);
+                memset(&g_download_session, 0, sizeof(g_download_session));
+                return;
+            }
+        }
+
+        if (br == 0U)
+        {
+            /* 索引越过文件尾：按全部发出处理 */
+            g_download_session.next_pack_index = g_download_session.total_packs;
+            break;
+        }
+
+        download_tx_pack(index0, g_download_buf, br);
+        g_download_session.next_pack_index = index0 + 1U;
+        g_download_session.bytes_sent += br;
+
+        /* 限频日志：每 64 包一条(每条日志也是一次 CDC TX,逐包打印会挤占发送窗口) */
+        if (((index0 % 64U) == 0U) ||
+            (g_download_session.next_pack_index >= g_download_session.total_packs))
+        {
+            usb_printf("[Download] Pack %lu/%lu sent, bytes=%u, total_sent=%lu\r\n",
+                       (unsigned long)(index0 + 1U),
+                       (unsigned long)g_download_session.total_packs,
+                       (unsigned int)br,
+                       (unsigned long)g_download_session.bytes_sent);
+        }
+
+        /* 预读下一包（数据与在途传输重叠） */
+        download_prefetch_next();
+
+        if (g_download_session.next_pack_index >= g_download_session.total_packs)
+        {
+            /* 全部发出（末包无 ACK，等 PC 的 STOP） */
+            g_download_session.active = 2U;
+            usb_printf("[Download] All packs sent, waiting for STOP\r\n");
+        }
     }
-
-    /* 使用 SendRecordPackHead_t 作为数据包头 */
-    SendRecordPackHead pack_head;
-    pack_head.totalPackNum = g_download_session.total_packs;
-    pack_head.currentPackIdx = g_download_session.next_pack_index + 1; /* 从1开始计数 */
-    pack_head.currentPackAddr = g_download_session.bytes_sent;
-    pack_head.packSize = br;
-    pack_head.crc32 = download_crc32(g_download_buf, br);
-    pack_head.reserved = 0;
-
-    /* 组合 pack_head + data 发送（tx_buf 为文件作用域静态，见上文） */
-    memcpy(tx_buf, &pack_head, sizeof(SendRecordPackHead));
-    memcpy(tx_buf + sizeof(SendRecordPackHead), g_download_buf, br);
-    uint32_t tx_len = sizeof(SendRecordPackHead) + br;
-
-    download_send_with_data(DVS_FILE_DOWNLOAD_DATA, tx_buf, tx_len);
-
-    /* 记录本包长度/时刻用于 ACK 超时重发（内容已在 tx_buf 中，见 USB_DownloadPoll） */
-    g_download_last_len = tx_len;
-    g_download_last_tick = HAL_GetTick();
-
-    g_download_session.bytes_sent += br;
-    g_download_session.active = 2; /* 等待 ACK */
-
-    usb_printf("[Download] Pack %lu/%lu sent, bytes=%u, total_sent=%lu\r\n",
-               g_download_session.next_pack_index + 1,
-               g_download_session.total_packs,
-               br,
-               g_download_session.bytes_sent);
 }
 
 /* --------------------------------------------------------------------------
@@ -2662,6 +2777,7 @@ static uint32_t USB_DownloadFileStart(uint8_t *data_in, uint32_t data_len, Frame
     g_download_session.total_packs = total_packs;
     g_download_session.pack_size = pack_size;
     g_download_session.next_pack_index = 0;
+    g_download_session.acked_index = DOWNLOAD_ACK_NONE;
     g_download_session.bytes_sent = 0;
     strncpy(g_download_session.file_path, file_path,
             sizeof(g_download_session.file_path) - 1);
@@ -2683,8 +2799,10 @@ static uint32_t USB_DownloadFileStart(uint8_t *data_in, uint32_t data_len, Frame
 
     pack_data(NULL, 0, &reply_user_head, &reply_frame_head, &packet_len);
 
-    /* 立即发送第一包 */
-    download_send_next_pack();
+    /* 窗口化发送前几包（W=DOWNLOAD_WINDOW_PACKS） */
+    g_download_last_progress_tick = HAL_GetTick();
+    g_download_prefetch_valid = false;
+    download_window_pump();
 
     return packet_len;
 
@@ -2710,8 +2828,9 @@ send_start_reply:;
  * -------------------------------------------------------------------------- */
 static uint32_t USB_DownloadFileDataAck(uint8_t *data_in, uint32_t data_len, FrameHeadInfo *frame_head, UserDataHeadInfo *user_head)
 {
+    (void)data_in;
+    (void)data_len;
     (void)frame_head;
-    (void)user_head;
 
     if (!g_download_session.active)
     {
@@ -2719,42 +2838,48 @@ static uint32_t USB_DownloadFileDataAck(uint8_t *data_in, uint32_t data_len, Fra
         return 0;
     }
 
-    // /* 解析ACK：pack_index(4字节) + result(4字节) */
-    // if (data_len < 8)
-    // {
-    //     usb_printf("[Download] ACK payload too short\r\n");
-    //     return 0;
-    // }
+    /* PC 的 ACK（getSendDataWithNoDatas）：
+     * nParameters1 = packIndex(1基), nParameters0 = result(0=OK, <0=请求重传) */
+    const uint32_t pack_index_1base = (uint32_t)user_head->nParameters1;
+    const int32_t result = user_head->nParameters0;
 
-    // uint32_t pack_index = *(uint32_t *)data_in;
-    // int32_t result = *(int32_t *)(data_in + 4);
-
-    // if (result != 0)
-    // {
-    //     /* PC 要求重传：回退文件指针 */
-    //     usb_printf("[Download] PC requested retransmit pack %lu\r\n", pack_index);
-    //     uint32_t seek_offset = (pack_index - 1) * g_download_session.pack_size; /* pack_index从1开始 */
-    //     f_lseek(&g_download_session.fil, seek_offset);
-    //     g_download_session.bytes_sent = seek_offset;
-    //     g_download_session.next_pack_index = pack_index - 1;
-    //     g_download_session.active = 1;
-    //     download_send_next_pack();
-    //     return 0;
-    // }
-
-    // /* 确认成功，推进包序号 */
-    g_download_session.next_pack_index++;
-    g_download_session.active = 1;
-
-    if (g_download_session.next_pack_index >= g_download_session.total_packs)
+    if ((pack_index_1base == 0U) ||
+        (pack_index_1base > g_download_session.total_packs))
     {
-        /* 所有包已确认，等待 PC 发 STOP */
-        usb_printf("[Download] All packs ACKed, waiting for STOP\r\n");
+        usb_printf("[Download] ACK index out of range: %lu\r\n",
+                   (unsigned long)pack_index_1base);
+        return 0;
+    }
+    const uint32_t index0 = pack_index_1base - 1U;
+
+    if (result != 0)
+    {
+        /* PC 请求重传：窗口回退到该包重发 */
+        usb_printf("[Download] PC requested retransmit pack %lu (result=%ld)\r\n",
+                   (unsigned long)pack_index_1base, (long)result);
+        g_download_session.next_pack_index = index0;
+        g_download_session.acked_index =
+            (index0 == 0U) ? DOWNLOAD_ACK_NONE : (index0 - 1U);
+        g_download_session.bytes_sent = index0 * g_download_session.pack_size;
+        g_download_prefetch_valid = false;
+        g_download_session.active = 1U;
+        g_download_last_progress_tick = HAL_GetTick();
+        download_window_pump();
         return 0;
     }
 
-    /* 发送下一包 */
-    download_send_next_pack();
+    /* 重复/过期 ACK 忽略；新 ACK 推进窗口。
+     * 注意：acked_index 初值为 DOWNLOAD_ACK_NONE(0xFFFFFFFF)。首个 ACK(pack1,
+     * index0=0)若不特判，`0 > 0xFFFFFFFF` 在无符号比较下恒为假 → acked 永不推进
+     * → 窗口卡在首窗 6 包、ACK 超时重发死循环。故哨兵值必须特判放行。 */
+    if ((g_download_session.acked_index == DOWNLOAD_ACK_NONE) ||
+        (index0 > g_download_session.acked_index))
+    {
+        g_download_session.acked_index = index0;
+        g_download_last_progress_tick = HAL_GetTick();
+    }
+
+    download_window_pump();
     return 0;
 }
 
