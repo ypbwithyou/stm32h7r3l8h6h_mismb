@@ -27,7 +27,7 @@ void SWR_Init(
     SWR_FrameCallback cb,
     void *ctx)
 {
-    r->buffer = (uint8_t *)mymalloc(SRAMIN, SWR_BUFFER_SIZE);
+    r->buffer = (uint8_t *)mymalloc(SRAMEX, SWR_BUFFER_SIZE);
     if (!r->buffer)
     {
         return;
