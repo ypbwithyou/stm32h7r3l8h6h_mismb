@@ -49,4 +49,12 @@ void SWR_ProcessBytes(
     const uint8_t *data,
     uint32_t len);
 
+/* 从 SPSC 帧队列取一帧拷贝到 dst（≤dst_size）。返回 1=取到，0=队列空。
+ * 主循环调用。队列是独立全局（HyperRAM），不进入接收器结构体。 */
+uint8_t SWR_PopFrame(
+    SlidingWindowReceiver_C *r,
+    uint8_t *dst,
+    uint32_t dst_size,
+    uint32_t *out_len);
+
 #endif

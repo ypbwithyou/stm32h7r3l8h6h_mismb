@@ -1236,22 +1236,18 @@ int8_t app_processor(void)
 
         offline_processor(g_offline_mode);
 
-        // ─── 最高优先级：接收到的完整协议帧 ───
-        if (g_slidingWindow_receiver.frame_flag)
+        // ─── 最高优先级：接收到的完整协议帧（SPSC 队列排空）───
+        // 帧已拷贝入 HyperRAM SPSC 队列（独立全局，与接收缓冲解耦），burst 期间
+        // 多帧全部保留；主循环逐个取出处理。接收器结构体未改动。
         {
-            // 主循环外定义，只分配一次
-            uint32_t flen = g_slidingWindow_receiver.frame_len_current;
-
-            // 1. 拷贝到静态缓冲
-            memcpy(frame_copy,
-                   g_slidingWindow_receiver.buffer + g_slidingWindow_receiver.frame_start_pos,
-                   flen);
-
-            // 2. 清标志
-            g_slidingWindow_receiver.frame_flag = 0;
-
-            // 3. 处理
-            on_frame(frame_copy, flen);
+            uint32_t flen = 0;
+            while (SWR_PopFrame(&g_slidingWindow_receiver,
+                                frame_copy,
+                                SWR_BUFFER_SIZE,
+                                &flen))
+            {
+                on_frame(frame_copy, flen);
+            }
         }
 
         USB_Display_All(g_IdaSystemStatus.st_dev_run.run_flag);
