@@ -214,9 +214,21 @@ USBD_CDC_ItfTypeDef USBD_CDC_fops =
         CDC_Receive,
         CDC_TransmitCplt};
 
-void usbd_cdc_transmit(uint8_t *data, uint32_t len)
+/* 等待上一帧 USB 传输完成。
+ * USBD_CDC_TransmitPacket 是异步的：返回后外设仍在 DMA 读取发送缓冲，
+ * 调用方在覆写共享缓冲（如 g_tx_packet）之前必须先调用本函数等待，
+ * 否则上一帧在线上被撕裂（PC 端 CRC32 mismatch / 重传风暴根因）。 */
+void usbd_cdc_tx_wait(void)
 {
     uint16_t timeout = USBD_CDC_TX_TIMROUT;
+    while ((g_usbd_cdc_tx_done != 1) && (--timeout != 0))
+    {
+        delay_ms(1);
+    }
+}
+
+void usbd_cdc_transmit(uint8_t *data, uint32_t len)
+{
     uint8_t status;
 
     if ((data == NULL) || (len == 0U))
@@ -229,10 +241,7 @@ void usbd_cdc_transmit(uint8_t *data, uint32_t len)
         return;
     }
 
-    while ((g_usbd_cdc_tx_done != 1) && (--timeout != 0))
-    {
-        delay_ms(1);
-    }
+    usbd_cdc_tx_wait();
 
     if (g_usbd_cdc_tx_done != 1)
     {

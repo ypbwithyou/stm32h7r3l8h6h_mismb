@@ -40,6 +40,11 @@ uint8_t *pack_data(
                          sizeof(uint32_t) +      // CRC32校验
                          sizeof(uint32_t);       // 帧尾
 
+    // 覆写共享发送缓冲前，先等上一帧 USB 传输完成：
+    // USBD_CDC_TransmitPacket 返回后外设仍在异步 DMA 读取 g_tx_packet，
+    // 直接写下一帧会把上一帧在线上撕裂（PC 端 CRC32 mismatch / 重传风暴根因）。
+    usbd_cdc_tx_wait();
+
     uint8_t *packet = g_tx_packet;
     uint8_t *ptr = packet;
 
