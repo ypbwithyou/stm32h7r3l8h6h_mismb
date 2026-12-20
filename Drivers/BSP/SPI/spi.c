@@ -6,6 +6,9 @@ SPI_HandleTypeDef g_spi_handle[3];
 DMA_HandleTypeDef g_spi_dma_rx_handle[3];
 DMA_HandleTypeDef g_spi_dma_tx_handle[3];
 
+/* txdata 为 NULL 时的占位发送缓冲（内容恒为 0，仅需在初始化后保持 cache 干净） */
+static uint8_t spi_dma_dummy_tx[32] __attribute__((aligned(32)));
+
 static uint32_t spi_get_dma_rx_request(uint8_t idx);
 static uint32_t spi_get_dma_tx_request(uint8_t idx);
 static DMA_Channel_TypeDef *spi_get_dma_rx_instance(uint8_t idx);
@@ -18,7 +21,6 @@ static void spi_dma_config(DMA_HandleTypeDef *hdma,
                            uint32_t request,
                            uint32_t direction);
 static void spi_cache_clean_range(const void *addr, uint32_t size);
-static void spi_cache_invalidate_range(const void *addr, uint32_t size);
 static void spi_sdnand_msp_init(void);
 static SPI_TypeDef *spi_get_instance(unsigned int spi_periph);
 static void spi_rx_dma_cplt_callback(DMA_HandleTypeDef *hdma);
@@ -28,8 +30,19 @@ static HAL_StatusTypeDef spi_start_rx_dma_only(SPI_HandleTypeDef *hspi,
                                                uint8_t *rxdata,
                                                uint16_t size);
 static void spi_finish_rx_dma_only(SPI_HandleTypeDef *hspi);
+static void spi_rx_frame_done(SPI_HandleTypeDef *hspi);
 static void spi_drain_rx_fifo(SPI_HandleTypeDef *hspi);
 static uint32_t spi_collect_error_flags(SPI_HandleTypeDef *hspi);
+static void spi_dma_abort_channel(DMA_HandleTypeDef *hdma);
+static void spi_dma_arm_rx(DMA_HandleTypeDef *hdma,
+                           uint32_t src_addr,
+                           uint32_t dst_addr,
+                           uint16_t size);
+static void spi_dma_arm_tx(DMA_HandleTypeDef *hdma,
+                           uint32_t src_addr,
+                           uint32_t dst_addr,
+                           uint16_t size);
+static void spi_rx_dma_irq_handler(DMA_HandleTypeDef *hdma);
 
 uint8_t spi_get_index(unsigned int spi_periph)
 {
@@ -200,6 +213,9 @@ void HAL_SPI_MspInit(SPI_HandleTypeDef *hspi)
 
     spi_dma_config(&g_spi_dma_rx_handle[idx], spi_get_dma_rx_instance(idx), spi_get_dma_rx_request(idx), DMA_PERIPH_TO_MEMORY);
     __HAL_LINKDMA(hspi, hdmarx, g_spi_dma_rx_handle[idx]);
+    /* 回调只注册一次，帧内不再重复赋值（HAL_DMA_DeInit 会清空回调，故放在其后） */
+    g_spi_dma_rx_handle[idx].XferCpltCallback = spi_rx_dma_cplt_callback;
+    g_spi_dma_rx_handle[idx].XferErrorCallback = spi_rx_dma_error_callback;
 
     spi_dma_config(&g_spi_dma_tx_handle[idx], spi_get_dma_tx_instance(idx), spi_get_dma_tx_request(idx), DMA_MEMORY_TO_PERIPH);
     __HAL_LINKDMA(hspi, hdmatx, g_spi_dma_tx_handle[idx]);
@@ -237,12 +253,14 @@ HAL_StatusTypeDef spi_read_write_dma_start(unsigned int spi_periph, const uint8_
         return HAL_ERROR;
     }
 
-    if (txdata != NULL)
+    if (txdata == NULL)
     {
-        spi_cache_clean_range(txdata, size);
+        txdata = spi_dma_dummy_tx;
     }
-    spi_cache_invalidate_range(rxdata, size);
+    spi_cache_clean_range(txdata, size);
 
+    /* 接收缓冲只在 DMA 完成后失效一次（见 gtim_invalidate_spi_rx_cache），
+     * 启动前无需重复失效，省去每帧 3 次 cache 操作。 */
     return spi_start_rx_dma_only(&g_spi_handle[idx], txdata, rxdata, size);
 }
 
@@ -252,8 +270,15 @@ void spi_dma_stop(unsigned int spi_periph)
 
     if (idx < SPI_USED_MAX)
     {
-        (void)HAL_SPI_DMAStop(&g_spi_handle[idx]);
+        /* 本版 HAL 的 HAL_SPI_DMAStop() 是未实现的空桩，不能中止 GPDMA 通道；
+         * 这里直接复位通道，避免通道永久停在 BUSY 导致后续 HAL_DMA_Start 失败。 */
+        spi_dma_abort_channel(g_spi_handle[idx].hdmatx);
+        spi_dma_abort_channel(g_spi_handle[idx].hdmarx);
         spi_finish_rx_dma_only(&g_spi_handle[idx]);
+        /* 中止后必须把 SPI 句柄恢复为 READY，否则下一次启动会一直返回 HAL_BUSY */
+        g_spi_handle[idx].State = HAL_SPI_STATE_READY;
+        g_spi_handle[idx].ErrorCode = HAL_SPI_ERROR_NONE;
+        __HAL_UNLOCK(&g_spi_handle[idx]);
     }
 }
 
@@ -288,7 +313,14 @@ unsigned char spi_read_write_byte_fast(unsigned int spi_periph,
     }
 
     hspi = &g_spi_handle[idx];
+    hspi->State = HAL_SPI_STATE_BUSY_TX_RX;
 
+    /* 清掉上一帧可能残留的标志，并确保 DMA 请求关闭（从 DMA 模式切换过来时） */
+    CLEAR_BIT(SPIx->CFG1, SPI_CFG1_TXDMAEN | SPI_CFG1_RXDMAEN);
+    SPIx->IFCR = SPI_IFCR_EOTC | SPI_IFCR_TXTFC | SPI_IFCR_UDRC | SPI_IFCR_OVRC |
+                 SPI_IFCR_TIFREC | SPI_IFCR_MODFC | SPI_IFCR_SUSPC;
+
+    __HAL_SPI_DISABLE(hspi);
     MODIFY_REG(SPIx->CR2, SPI_CR2_TSIZE, size);
     __HAL_SPI_ENABLE(hspi);
     SET_BIT(SPIx->CR1, SPI_CR1_CSTART);
@@ -312,6 +344,7 @@ unsigned char spi_read_write_byte_fast(unsigned int spi_periph,
         }
     }
 
+    timeout = 10000U;
     while (((SPIx->SR & SPI_SR_EOT) == 0U) && (--timeout != 0U))
     {
     }
@@ -334,6 +367,7 @@ unsigned char spi_read_write_halfword_fast(unsigned int spi_periph, uint16_t *tx
     SPI_HandleTypeDef *hspi;
     uint32_t timeout = 1000U;
     uint8_t word_count;
+    uint32_t dsize_orig;
 
     if ((SPIx == NULL) || (idx >= SPI_USED_MAX))
     {
@@ -341,12 +375,18 @@ unsigned char spi_read_write_halfword_fast(unsigned int spi_periph, uint16_t *tx
     }
 
     hspi = &g_spi_handle[idx];
+    dsize_orig = SPIx->CFG1 & SPI_CFG1_DSIZE;
 
+    /* DSIZE 只能在 SPE=0 时修改；不改 MBR，避免把 SPI 时钟改成 /4 后切回 DMA 时速率漂移 */
+    __HAL_SPI_DISABLE(hspi);
     MODIFY_REG(SPIx->CFG1, SPI_CFG1_DSIZE, (15U << SPI_CFG1_DSIZE_Pos));
+    SPIx->IFCR = SPI_IFCR_EOTC | SPI_IFCR_TXTFC | SPI_IFCR_UDRC | SPI_IFCR_OVRC |
+                 SPI_IFCR_TIFREC | SPI_IFCR_MODFC | SPI_IFCR_SUSPC;
     __HAL_SPI_ENABLE(hspi);
 
-    SPIx->CFG1 &= ~SPI_CFG1_MBR;
-    SPIx->CFG1 |= SPI_CFG1_MBR_0;
+    /* 没有 TSIZE + CSTART，SPI 根本不会开始传输 */
+    MODIFY_REG(SPIx->CR2, SPI_CR2_TSIZE, size);
+    SET_BIT(SPIx->CR1, SPI_CR1_CSTART);
 
     for (word_count = 0U; word_count < size; word_count++)
     {
@@ -385,8 +425,10 @@ unsigned char spi_read_write_halfword_fast(unsigned int spi_periph, uint16_t *tx
     {
     }
 
-    MODIFY_REG(SPIx->CFG1, SPI_CFG1_DSIZE, (7U << SPI_CFG1_DSIZE_Pos));
+    __HAL_SPI_DISABLE(hspi);
+    MODIFY_REG(SPIx->CFG1, SPI_CFG1_DSIZE, dsize_orig);
     SPIx->IFCR = SPI_IFCR_EOTC | SPI_IFCR_TXTFC;
+    hspi->State = HAL_SPI_STATE_READY;
 
     return word_count;
 }
@@ -506,21 +548,6 @@ static void spi_cache_clean_range(const void *addr, uint32_t size)
     SCB_CleanDCache_by_Addr((uint32_t *)start, (int32_t)(end - start));
 }
 
-static void spi_cache_invalidate_range(const void *addr, uint32_t size)
-{
-    uintptr_t start;
-    uintptr_t end;
-
-    if ((addr == NULL) || (size == 0U))
-    {
-        return;
-    }
-
-    start = ((uintptr_t)addr) & ~((uintptr_t)31U);
-    end = (((uintptr_t)addr) + size + 31U) & ~((uintptr_t)31U);
-    SCB_InvalidateDCache_by_Addr((uint32_t *)start, (int32_t)(end - start));
-}
-
 static void spi_drain_rx_fifo(SPI_HandleTypeDef *hspi)
 {
     while ((hspi->Instance->SR & SPI_SR_RXP) != 0U)
@@ -554,6 +581,102 @@ static uint32_t spi_collect_error_flags(SPI_HandleTypeDef *hspi)
     return err;
 }
 
+static void spi_dma_clear_flags(DMA_HandleTypeDef *hdma)
+{
+    hdma->Instance->CFCR = DMA_CSR_TCF | DMA_CSR_HTF | DMA_CSR_DTEF | DMA_CSR_ULEF |
+                           DMA_CSR_USEF | DMA_CSR_SUSPF | DMA_CSR_TOF;
+}
+
+/* 非阻塞、无 HAL 锁的通道中止：直接复位通道并清标志，保证下一次可以立即重新装载。
+ * HAL_DMA_Abort() 内含 SUSP 等待循环，不适合在 ISR 内调用；而本版 HAL 的
+ * HAL_SPI_DMAStop() 是空实现，因此必须在这里显式中止 GPDMA 通道。 */
+static void spi_dma_abort_channel(DMA_HandleTypeDef *hdma)
+{
+    DMA_Channel_TypeDef *ch;
+
+    if ((hdma == NULL) || (hdma->Instance == NULL))
+    {
+        return;
+    }
+
+    ch = hdma->Instance;
+    if ((ch->CCR & DMA_CCR_EN) != 0U)
+    {
+        uint32_t guard = 256U;
+        ch->CCR |= (DMA_CCR_SUSP | DMA_CCR_RESET);
+        while (((ch->CCR & DMA_CCR_EN) != 0U) && (--guard != 0U))
+        {
+        }
+    }
+    else
+    {
+        ch->CCR |= DMA_CCR_RESET;
+    }
+
+    spi_dma_clear_flags(hdma);
+    hdma->State = HAL_DMA_STATE_READY;
+    hdma->ErrorCode = HAL_DMA_ERROR_NONE;
+    __HAL_UNLOCK(hdma);
+}
+
+/* 直接写 GPDMA 寄存器装载接收通道（等价于 HAL_DMA_Start_IT 的最小集合），
+ * 省去 HAL 的锁、状态检查与逐项配置，供帧内 3 路并发启动使用。 */
+static void spi_dma_arm_rx(DMA_HandleTypeDef *hdma,
+                           uint32_t src_addr,
+                           uint32_t dst_addr,
+                           uint16_t size)
+{
+    DMA_Channel_TypeDef *ch = hdma->Instance;
+
+    if ((ch->CCR & DMA_CCR_EN) != 0U)
+    {
+        uint32_t guard = 256U;
+        ch->CCR |= (DMA_CCR_SUSP | DMA_CCR_RESET);
+        while (((ch->CCR & DMA_CCR_EN) != 0U) && (--guard != 0U))
+        {
+        }
+    }
+    ch->CCR &= ~(DMA_CCR_EN | DMA_CCR_SUSP | DMA_CCR_RESET);
+    MODIFY_REG(ch->CBR1, DMA_CBR1_BNDT, (uint32_t)size);
+    spi_dma_clear_flags(hdma);
+    ch->CSAR = src_addr;
+    ch->CDAR = dst_addr;
+    hdma->ErrorCode = HAL_DMA_ERROR_NONE;
+    hdma->State = HAL_DMA_STATE_BUSY;
+    __HAL_UNLOCK(hdma);
+    ch->CCR |= (DMA_CCR_TCIE | DMA_CCR_DTEIE | DMA_CCR_ULEIE | DMA_CCR_USEIE | DMA_CCR_TOIE | DMA_CCR_EN);
+}
+
+/* TX 通道只负责按 SPI 的 TX 请求把占位字节推入 TXDR；不使能任何中断，
+ * 帧结束由 RX DMA 完成中断统一判定（届时 TX 必然已发完）。 */
+static void spi_dma_arm_tx(DMA_HandleTypeDef *hdma,
+                           uint32_t src_addr,
+                           uint32_t dst_addr,
+                           uint16_t size)
+{
+    DMA_Channel_TypeDef *ch = hdma->Instance;
+
+    if ((ch->CCR & DMA_CCR_EN) != 0U)
+    {
+        uint32_t guard = 256U;
+        ch->CCR |= (DMA_CCR_SUSP | DMA_CCR_RESET);
+        while (((ch->CCR & DMA_CCR_EN) != 0U) && (--guard != 0U))
+        {
+        }
+    }
+    ch->CCR &= ~(DMA_CCR_EN | DMA_CCR_SUSP | DMA_CCR_RESET);
+    MODIFY_REG(ch->CBR1, DMA_CBR1_BNDT, (uint32_t)size);
+    spi_dma_clear_flags(hdma);
+    ch->CSAR = src_addr;
+    ch->CDAR = dst_addr;
+    hdma->ErrorCode = HAL_DMA_ERROR_NONE;
+    hdma->State = HAL_DMA_STATE_BUSY;
+    __HAL_UNLOCK(hdma);
+    ch->CCR &= ~(DMA_CCR_TCIE | DMA_CCR_HTIE | DMA_CCR_DTEIE | DMA_CCR_ULEIE |
+                 DMA_CCR_USEIE | DMA_CCR_TOIE | DMA_CCR_SUSPIE);
+    ch->CCR |= DMA_CCR_EN;
+}
+
 static void spi_finish_rx_dma_only(SPI_HandleTypeDef *hspi)
 {
     __HAL_SPI_DISABLE_IT(hspi, (SPI_IT_EOT | SPI_IT_TXP | SPI_IT_RXP | SPI_IT_DXP |
@@ -566,10 +689,21 @@ static void spi_finish_rx_dma_only(SPI_HandleTypeDef *hspi)
     __HAL_SPI_DISABLE(hspi);
 }
 
+/* 正常帧完成：只撤掉 DMA 请求、清 EOT 等标志，保持 SPI 使能，
+ * 下一帧只需重装 TSIZE/CSTART，避免每帧“关 SPI→清标志→重开”的额外开销。 */
+static void spi_rx_frame_done(SPI_HandleTypeDef *hspi)
+{
+    CLEAR_BIT(hspi->Instance->CFG1, SPI_CFG1_TXDMAEN | SPI_CFG1_RXDMAEN);
+    hspi->Instance->IFCR = SPI_IFCR_EOTC | SPI_IFCR_TXTFC | SPI_IFCR_UDRC |
+                           SPI_IFCR_OVRC | SPI_IFCR_TIFREC | SPI_IFCR_MODFC |
+                           SPI_IFCR_SUSPC;
+    hspi->State = HAL_SPI_STATE_READY;
+}
+
 static void spi_rx_dma_cplt_callback(DMA_HandleTypeDef *hdma)
 {
     SPI_HandleTypeDef *hspi = (SPI_HandleTypeDef *)hdma->Parent;
-    uint32_t timeout = 2048U;
+    uint32_t timeout = 256U;
     uint32_t err;
     uint32_t sr;
 
@@ -578,6 +712,7 @@ static void spi_rx_dma_cplt_callback(DMA_HandleTypeDef *hdma)
         return;
     }
 
+    /* RX DMA 完成时最后一个字节已收完，TXC 通常已置位，这里只做短兜底等待 */
     while (((hspi->Instance->SR & SPI_SR_TXC) == 0U) && (--timeout != 0U))
     {
     }
@@ -594,8 +729,7 @@ static void spi_rx_dma_cplt_callback(DMA_HandleTypeDef *hdma)
         err |= HAL_SPI_ERROR_FLAG;
     }
 
-    spi_finish_rx_dma_only(hspi);
-    hspi->State = HAL_SPI_STATE_READY;
+    spi_rx_frame_done(hspi);
     hspi->ErrorCode = err;
 
     if (err != HAL_SPI_ERROR_NONE)
@@ -630,11 +764,9 @@ static HAL_StatusTypeDef spi_start_rx_dma_only(SPI_HandleTypeDef *hspi,
                                                uint8_t *rxdata,
                                                uint16_t size)
 {
-    HAL_StatusTypeDef errorcode;
-    uint16_t tx_sent = 0U;
-    uint32_t timeout;
+    SPI_TypeDef *SPIx;
 
-    if ((hspi == NULL) || (rxdata == NULL) || (size == 0U))
+    if ((hspi == NULL) || (rxdata == NULL) || (txdata == NULL) || (size == 0U))
     {
         return HAL_ERROR;
     }
@@ -658,56 +790,72 @@ static HAL_StatusTypeDef spi_start_rx_dma_only(SPI_HandleTypeDef *hspi,
     hspi->TxISR = NULL;
     hspi->RxISR = NULL;
 
+    SPIx = hspi->Instance;
     SPI_2LINES(hspi);
-    spi_finish_rx_dma_only(hspi);
 
-    hspi->hdmarx->XferHalfCpltCallback = NULL;
-    hspi->hdmarx->XferCpltCallback = spi_rx_dma_cplt_callback;
-    hspi->hdmarx->XferErrorCallback = spi_rx_dma_error_callback;
-    hspi->hdmarx->XferAbortCallback = NULL;
-    hspi->hdmatx->XferHalfCpltCallback = NULL;
-    hspi->hdmatx->XferCpltCallback = NULL;
-    hspi->hdmatx->XferErrorCallback = NULL;
-    hspi->hdmatx->XferAbortCallback = NULL;
+    /* 帧间只做最小复位：中止残留 DMA、清 DMA 请求与标志，不关 SPI、不 drain FIFO */
+    spi_dma_abort_channel(hspi->hdmatx);
+    spi_dma_abort_channel(hspi->hdmarx);
+    CLEAR_BIT(SPIx->CFG1, SPI_CFG1_TXDMAEN | SPI_CFG1_RXDMAEN);
+    SPIx->IFCR = SPI_IFCR_EOTC | SPI_IFCR_TXTFC | SPI_IFCR_UDRC | SPI_IFCR_OVRC |
+                 SPI_IFCR_TIFREC | SPI_IFCR_MODFC | SPI_IFCR_SUSPC;
 
-    errorcode = HAL_DMA_Start_IT(hspi->hdmarx,
-                                 (uint32_t)&hspi->Instance->RXDR,
-                                 (uint32_t)hspi->pRxBuffPtr,
-                                 size);
-    if (errorcode != HAL_OK)
-    {
-        hspi->State = HAL_SPI_STATE_READY;
-        hspi->ErrorCode = HAL_SPI_ERROR_DMA;
-        __HAL_UNLOCK(hspi);
-        return HAL_ERROR;
-    }
+    /* 收发都由 GPDMA 搬运：SPI4 是 limited 实例（TX FIFO 仅 8 字节），
+     * 若由 CPU 推 16 字节会在 ISR 里忙等约 5us；改用 TX DMA 后 ISR 立即返回。 */
+    spi_dma_arm_tx(hspi->hdmatx, (uint32_t)txdata, (uint32_t)&SPIx->TXDR, size);
+    spi_dma_arm_rx(hspi->hdmarx, (uint32_t)&SPIx->RXDR, (uint32_t)rxdata, size);
 
-    MODIFY_REG(hspi->Instance->CR2, SPI_CR2_TSIZE, size);
-    SET_BIT(hspi->Instance->CFG1, SPI_CFG1_RXDMAEN);
+    /* TSIZE 在 SPE=0 下改写（仅关/开 SPE，不做 FIFO/标志/中断的全套清理） */
+    __HAL_SPI_DISABLE(hspi);
+    MODIFY_REG(SPIx->CR2, SPI_CR2_TSIZE, size);
+    SET_BIT(SPIx->CFG1, SPI_CFG1_RXDMAEN | SPI_CFG1_TXDMAEN);
     __HAL_SPI_ENABLE(hspi);
-    SET_BIT(hspi->Instance->CR1, SPI_CR1_CSTART);
+    SET_BIT(SPIx->CR1, SPI_CR1_CSTART);
     __HAL_UNLOCK(hspi);
 
-    for (tx_sent = 0U; tx_sent < size; tx_sent++)
+    return HAL_OK;
+}
+
+/* 精简版 GPDMA 通道中断：跳过 HAL_DMA_IRQHandler 的全局标志/多分支判断，
+ * 只处理本通道的 TC 与错误标志，然后调用已注册回调。 */
+static void spi_rx_dma_irq_handler(DMA_HandleTypeDef *hdma)
+{
+    DMA_Channel_TypeDef *ch;
+    uint32_t csr;
+
+    if ((hdma == NULL) || (hdma->Instance == NULL))
     {
-        timeout = 512U;
-        while (((hspi->Instance->SR & SPI_SR_TXP) == 0U) && (--timeout != 0U))
-        {
-        }
-
-        if (timeout == 0U)
-        {
-            (void)HAL_DMA_Abort(hspi->hdmarx);
-            spi_finish_rx_dma_only(hspi);
-            hspi->State = HAL_SPI_STATE_READY;
-            hspi->ErrorCode = HAL_SPI_ERROR_FLAG;
-            return HAL_ERROR;
-        }
-
-        *(__IO uint8_t *)&hspi->Instance->TXDR = (txdata != NULL) ? txdata[tx_sent] : 0xFFU;
+        return;
     }
 
-    return HAL_OK;
+    ch = hdma->Instance;
+    csr = ch->CSR;
+
+    if ((csr & DMA_CSR_TCF) != 0U)
+    {
+        ch->CFCR = DMA_CSR_TCF | DMA_CSR_HTF;
+        hdma->State = HAL_DMA_STATE_READY;
+        __HAL_UNLOCK(hdma);
+        if (hdma->XferCpltCallback != NULL)
+        {
+            hdma->XferCpltCallback(hdma);
+        }
+        return;
+    }
+
+    if ((csr & (DMA_CSR_DTEF | DMA_CSR_ULEF | DMA_CSR_USEF | DMA_CSR_TOF | DMA_CSR_SUSPF)) != 0U)
+    {
+        ch->CFCR = DMA_CSR_TCF | DMA_CSR_HTF | DMA_CSR_DTEF | DMA_CSR_ULEF |
+                   DMA_CSR_USEF | DMA_CSR_SUSPF | DMA_CSR_TOF;
+        ch->CCR |= DMA_CCR_RESET;
+        hdma->ErrorCode |= HAL_DMA_ERROR_DTE;
+        hdma->State = HAL_DMA_STATE_READY;
+        __HAL_UNLOCK(hdma);
+        if (hdma->XferErrorCallback != NULL)
+        {
+            hdma->XferErrorCallback(hdma);
+        }
+    }
 }
 
 static void spi_sdnand_msp_init(void)
@@ -742,7 +890,7 @@ static void spi_sdnand_msp_init(void)
 
 void GPDMA1_Channel1_IRQHandler(void)
 {
-    HAL_DMA_IRQHandler(&g_spi_dma_rx_handle[0]);
+    spi_rx_dma_irq_handler(&g_spi_dma_rx_handle[0]);
 }
 
 void GPDMA1_Channel2_IRQHandler(void)
@@ -752,7 +900,7 @@ void GPDMA1_Channel2_IRQHandler(void)
 
 void GPDMA1_Channel3_IRQHandler(void)
 {
-    HAL_DMA_IRQHandler(&g_spi_dma_rx_handle[1]);
+    spi_rx_dma_irq_handler(&g_spi_dma_rx_handle[1]);
 }
 
 void GPDMA1_Channel4_IRQHandler(void)
@@ -762,7 +910,7 @@ void GPDMA1_Channel4_IRQHandler(void)
 
 void GPDMA1_Channel5_IRQHandler(void)
 {
-    HAL_DMA_IRQHandler(&g_spi_dma_rx_handle[2]);
+    spi_rx_dma_irq_handler(&g_spi_dma_rx_handle[2]);
 }
 
 void GPDMA1_Channel6_IRQHandler(void)

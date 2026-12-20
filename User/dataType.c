@@ -43,7 +43,7 @@ const Dev_ch_cfg_index g_ida_ch_rate[] =
         {51200.0f, SAMPLE_RATE_INDEX_51200HZ},
         {65536.0f, SAMPLE_RATE_INDEX_65536HZ},
         {102400.0f, SAMPLE_RATE_INDEX_102400HZ},
-        // {131072.0f, SAMPLE_RATE_INDEX_131072HZ},
+        {131072.0f, SAMPLE_RATE_INDEX_131072HZ}, /* 3 通道：DMA 预算内；超出 DMA 极限时由 Polling 兜底 */
         // {204800.0f, SAMPLE_RATE_INDEX_204800HZ},
         // {256000.0f, SAMPLE_RATE_INDEX_256000HZ},
 };

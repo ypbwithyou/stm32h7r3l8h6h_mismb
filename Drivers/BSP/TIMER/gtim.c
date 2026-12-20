@@ -12,6 +12,7 @@ TIM_HandleTypeDef g_timx_ticks_handle = {0};
 volatile uint32_t g_gtim_it_counts = 0;
 volatile uint32_t g_isr_overrun_count = 0;
 static volatile uint8_t g_dma_busy = 0U;
+static volatile uint8_t g_dma_overrun_streak = 0U;
 static volatile uint8_t g_dma_pending_mask = 0U;
 static volatile uint8_t g_dma_done_mask = 0U;
 static volatile uint16_t g_dma_fail_streak = 0U;
@@ -82,37 +83,32 @@ static uint8_t gtim_dma_size_bytes(uint8_t spi_idx)
 static void gtim_invalidate_spi_rx_cache(uint8_t spi_idx, uint8_t bytes)
 {
     uintptr_t start;
-    uintptr_t end;
 
     if ((spi_idx >= SPI_NUM) || (bytes == 0U))
     {
         return;
     }
 
-    start = ((uintptr_t)&spi_rx_buffer[spi_idx][0]) & ~((uintptr_t)31U);
-    end = (((uintptr_t)&spi_rx_buffer[spi_idx][0]) + bytes + 31U) & ~((uintptr_t)31U);
-    SCB_InvalidateDCache_by_Addr((uint32_t *)start, (int32_t)(end - start));
+    /* spi_rx_buffer 每路按 32B 对齐且行宽 32B，一行对应一个 cache line，直接失效整行 */
+    start = (uintptr_t)&spi_rx_buffer[spi_idx][0];
+    SCB_InvalidateDCache_by_Addr((uint32_t *)start, (int32_t)SPI_RX_BUF_STRIDE);
 }
 
 static void gtim_copy_rx_to_adc_buf(uint8_t spi_idx)
 {
     uint8_t adc_cnt = g_spi_adc_cnt[spi_idx];
+    const uint8_t *src = &spi_rx_buffer[spi_idx][0];
 
     for (uint8_t i = 0U; i < adc_cnt; i++)
     {
-        g_adc_buf[spi_idx][i] = (uint16_t)(((uint16_t)spi_rx_buffer[spi_idx][2U * i] << 8) |
-                                           spi_rx_buffer[spi_idx][2U * i + 1U]);
+        /* 线序为大端（高字节先出），小端读取后做 16 位字节交换 */
+        g_adc_buf[spi_idx][i] = __REV16(*(const uint16_t *)(const void *)&src[2U * i]);
     }
 }
 
 static void gtim_collect_frame_polling(void)
 {
-    ADS8319_CONVST_HIGH();
-
-    for (uint16_t i = 0; i < 1100U; i++)
-    {
-        __NOP();
-    }
+    ads8319_start_convst();
 
     for (uint8_t spi = 0U; spi < SPI_NUM; spi++)
     {
@@ -124,8 +120,8 @@ static void gtim_collect_frame_polling(void)
         ads8319_read_daisy_chain_fast((unsigned int)(spi + 1U), g_spi_adc_cnt[spi], g_adc_buf[spi]);
         g_dma_cplt_count[spi]++;
     }
- 
-    ADS8319_CONVST_LOW();
+
+    ads8319_stop_transfer();
 
     for (uint8_t i = 0U; i < g_write_cnt; i++)
     {
@@ -153,6 +149,7 @@ static void gtim_finish_frame_from_isr(void)
     g_dma_pending_mask = 0U;
     g_dma_done_mask = 0U;
     g_dma_fail_streak = 0U;
+    g_dma_overrun_streak = 0U;
 }
 
 static void gtim_abort_frame_from_isr(void)
@@ -203,6 +200,7 @@ void gtim_timx_int_init(unsigned short arr, unsigned short psc)
     g_gtim_it_counts = 0U;
     g_isr_overrun_count = 0U;
     g_dma_busy = 0U;
+    g_dma_overrun_streak = 0U;
     g_dma_pending_mask = 0U;
     g_dma_done_mask = 0U;
     g_dma_fail_streak = 0U;
@@ -240,6 +238,12 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
 
     if (AdcCollectorGetMode() == ADC_COLLECT_MODE_POLLING)
     {
+        /* 模式切换瞬间若仍有在途 DMA 帧，先丢弃本次节拍，等配置流程中止旧帧 */
+        if (g_dma_busy != 0U)
+        {
+            g_isr_overrun_count++;
+            return;
+        }
         gtim_collect_frame_polling();
         return;
     }
@@ -247,8 +251,16 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
     if (g_dma_busy != 0U)
     {
         g_isr_overrun_count++;
+        /* 连续两个节拍仍未完成，说明通道卡死（如 TX 通道错误无中断），强制中止释放总线 */
+        g_dma_overrun_streak++;
+        if (g_dma_overrun_streak >= 2U)
+        {
+            g_dma_overrun_streak = 0U;
+            gtim_abort_frame_from_isr();
+        }
         return;
     }
+    g_dma_overrun_streak = 0U;
 
     g_dma_busy = 1U;
     g_dma_pending_mask = 0U;
@@ -274,7 +286,7 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
                                        bytes);
         if (ret != HAL_OK)
         {
-            g_dma_pending_mask &= (uint8_t)~(1U << spi);
+            /* 保留该路 pending 位，让 abort 一并复位其 SPI/DMA 状态与句柄 State */
             g_dma_start_fail_count++;
             g_last_start_fail_spi = spi;
             gtim_abort_frame_from_isr();
@@ -366,6 +378,7 @@ void gtim_timx_cfg(uint16_t arr, uint16_t psc)
     g_gtim_it_counts = 0U;
     g_isr_overrun_count = 0U;
     g_dma_busy = 0U;
+    g_dma_overrun_streak = 0U;
     g_dma_pending_mask = 0U;
     g_dma_done_mask = 0U;
     g_dma_fail_streak = 0U;
@@ -390,14 +403,21 @@ void gtim_timx_start(void)
 
 void gtim_timx_stop(void)
 {
+    uint32_t primask;
+
     __HAL_TIM_DISABLE(&g_gtimx_handle);
     __HAL_TIM_DISABLE_IT(&g_gtimx_handle, TIM_IT_UPDATE);
     __HAL_TIM_CLEAR_FLAG(&g_gtimx_handle, TIM_FLAG_UPDATE);
 
+    /* 停采/重配可能发生在主循环，此时 GPDMA 完成中断仍在途：
+     * 关中断后再中止在途帧，避免与 DMA ISR 竞争 SPI/DMA 状态机。 */
+    primask = __get_PRIMASK();
+    __disable_irq();
     if (g_dma_busy != 0U)
     {
         gtim_abort_frame_from_isr();
     }
+    __set_PRIMASK(primask);
 }
 
 uint32_t get_gtim_interrupt_count(void)

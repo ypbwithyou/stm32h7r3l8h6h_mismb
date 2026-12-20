@@ -7,7 +7,7 @@ volatile unsigned char current_rx_buffer = 0;
 volatile unsigned char ready_rx_buffer = 0;
 volatile unsigned int transfer_count = 0;
 
-unsigned char spi_rx_buffer[SPI_USED_MAX][RX_BUFFER_SIZE] __attribute__((aligned(32)));
+unsigned char spi_rx_buffer[SPI_USED_MAX][SPI_RX_BUF_STRIDE] __attribute__((aligned(32)));
 unsigned char spi_tx_buffer[TOTAL_DATA_BYTES] __attribute__((aligned(32)));
 
 void ads8319_common_gpio_init(void)
@@ -39,11 +39,23 @@ void ads8319_spi_gpio_init(unsigned int spi_periph)
 
 void ads8319_start_convst(void)
 {
+    uint32_t start;
+
     ADS8319_CONVST_HIGH();
 
-    for (uint16_t i = 0; i < 900U; i++)
+    if ((DWT->CTRL & DWT_CTRL_CYCCNTENA_Msk) == 0U)
     {
-        __NOP();
+        /* DWT 未启动时退回原 NOP 忙等 */
+        for (uint16_t i = 0; i < 900U; i++)
+        {
+            __NOP();
+        }
+        return;
+    }
+
+    start = DWT->CYCCNT;
+    while ((DWT->CYCCNT - start) < ADS8319_CONV_WAIT_CYCLES)
+    {
     }
 }
 

@@ -1,5 +1,6 @@
 #include "collector_processor.h"
 #include "./BSP/TIMER/gtim.h"
+#include "./BSP/ADS8319/ads8319.h"
 #include "dataType.h"
 
 #include "usbd_cdc_if.h"
@@ -126,19 +127,102 @@ done:
 }
 }
 
+/* ===================== 采集帧时间预算（决定 DMA / Polling 模式） =====================
+ * SPI 总线时钟：SPI1/SPI2 取 PLL1Q(240MHz)/8 = 30MHz；SPI4(代码中 SPI3_SPI) 取 PLL2Q(100MHz)/8 = 12.5MHz。
+ * 每帧耗时 = CONVST 转换等待 + 菊花链移位时间 + 帧固定开销。
+ *   DMA：三路并行移位，取最慢一路；Polling：三路顺序移位，取总和。
+ * 固定开销为精简后路径的估算值（ISR 入口/退出、DMA 装载、每路完成回调、cb_write），实测后可微调。
+ */
+#define ADC_SPI1_CLK_HZ          30000000UL
+#define ADC_SPI2_CLK_HZ          30000000UL
+#define ADC_SPI4_CLK_HZ          12500000UL
+#define ADC_DMA_FIXED_NS         1800UL
+#define ADC_POLL_FIXED_NS        800UL
+#define ADC_POLL_BUS_OVERHEAD_NS 200UL
+/* 预算安全余量：要求 帧周期 * 5 >= 需求 * 6（约 20% 余量） */
+#define ADC_BUDGET_MARGIN_NUM    6UL
+#define ADC_BUDGET_MARGIN_DEN    5UL
+
+typedef struct
+{
+    uint32_t period_ns;     /* 帧周期 */
+    uint32_t dma_need_ns;   /* DMA 模式每帧需求 */
+    uint32_t poll_need_ns;  /* Polling 模式每帧需求 */
+    uint8_t dma_ok;         /* 预算内可走 DMA */
+    uint8_t poll_ok;        /* 预算内且通道数允许可走 Polling */
+} AdcCollectBudget_t;
+
+static void adc_collect_budget(uint32_t rate_hz, uint8_t ch_cnt, AdcCollectBudget_t *b)
+{
+    static const uint32_t bus_clk[SPI_NUM] = {ADC_SPI1_CLK_HZ, ADC_SPI2_CLK_HZ, ADC_SPI4_CLK_HZ};
+    uint32_t max_shift_ns = 0U;
+    uint32_t sum_shift_ns = 0U;
+
+    b->period_ns = 0U;
+    b->dma_need_ns = 0U;
+    b->poll_need_ns = 0U;
+    b->dma_ok = 0U;
+    b->poll_ok = 0U;
+
+    if (rate_hz == 0U)
+    {
+        return;
+    }
+
+    b->period_ns = (uint32_t)(1000000000ULL / (uint64_t)rate_hz);
+
+    for (uint8_t spi = 0U; spi < SPI_NUM; spi++)
+    {
+        uint32_t bytes = (uint32_t)g_spi_adc_cnt[spi] * ADC_DATA_LEN;
+        uint32_t shift_ns;
+
+        if (bytes == 0U)
+        {
+            continue;
+        }
+        shift_ns = (uint32_t)(((uint64_t)bytes * 8ULL * 1000000000ULL) / (uint64_t)bus_clk[spi]);
+        if (shift_ns > max_shift_ns)
+        {
+            max_shift_ns = shift_ns;
+        }
+        sum_shift_ns += shift_ns + ADC_POLL_BUS_OVERHEAD_NS;
+    }
+
+    b->dma_need_ns = (uint32_t)ADS8319_CONV_WAIT_NS + max_shift_ns + ADC_DMA_FIXED_NS;
+    b->poll_need_ns = (uint32_t)ADS8319_CONV_WAIT_NS + sum_shift_ns + ADC_POLL_FIXED_NS;
+
+    if (b->period_ns * ADC_BUDGET_MARGIN_DEN >= b->dma_need_ns * ADC_BUDGET_MARGIN_NUM)
+    {
+        b->dma_ok = 1U;
+    }
+    if ((ch_cnt > 0U) && (ch_cnt <= ADC_POLL_MAX_CHANNELS) &&
+        (b->period_ns * ADC_BUDGET_MARGIN_DEN >= b->poll_need_ns * ADC_BUDGET_MARGIN_NUM))
+    {
+        b->poll_ok = 1U;
+    }
+}
+
 uint32_t AdcCollectorMatchSampleRate(uint32_t requested_rate, uint8_t enabled_ch_cnt)
 {
+    AdcCollectBudget_t budget;
+
     if ((requested_rate == 0U) || (enabled_ch_cnt == 0U))
     {
         return 0U;
     }
 
-    if (requested_rate > ADC_DMA_MAX_RATE)
+    /* 超过当前配置下的 DMA 能力时，若满足 Polling 预算（通道数 <= 3）仍允许；
+     * 两者都超出预算才拒绝。 */
+    adc_collect_budget(requested_rate, enabled_ch_cnt, &budget);
+    if ((budget.dma_ok == 0U) && (budget.poll_ok == 0U))
     {
-        if (enabled_ch_cnt > ADC_POLL_MAX_CHANNELS)
-        {
-            return 0U;
-        }
+        usb_printf("[CollectCfg] reject %luHz: period=%luns dma_need=%luns poll_need=%luns ch=%u\r\n",
+                   (unsigned long)requested_rate,
+                   (unsigned long)budget.period_ns,
+                   (unsigned long)budget.dma_need_ns,
+                   (unsigned long)budget.poll_need_ns,
+                   (unsigned int)enabled_ch_cnt);
+        return 0U;
     }
 
     for (uint32_t i = 0U; i < g_ida_ch_rate_count; i++)
@@ -159,7 +243,35 @@ uint32_t AdcCollectorMatchSampleRate(uint32_t requested_rate, uint8_t enabled_ch
 
 AdcCollectMode AdcCollectorSelectMode(uint32_t sample_rate)
 {
-    g_adc_collect_mode = (sample_rate > ADC_DMA_MAX_RATE) ? ADC_COLLECT_MODE_POLLING : ADC_COLLECT_MODE_DMA;
+    AdcCollectBudget_t budget;
+
+    adc_collect_budget(sample_rate, g_enabled_ch_cnt, &budget);
+
+    if (budget.dma_ok != 0U)
+    {
+        g_adc_collect_mode = ADC_COLLECT_MODE_DMA;
+    }
+    else if (budget.poll_ok != 0U)
+    {
+        /* 超出 DMA 采集极限：退回 Polling（仅允许 <=3 通道且预算内） */
+        g_adc_collect_mode = ADC_COLLECT_MODE_POLLING;
+    }
+    else
+    {
+        /* MatchSampleRate 已拦截；这里保底走 DMA，避免出现未初始化模式 */
+        g_adc_collect_mode = ADC_COLLECT_MODE_DMA;
+    }
+
+    usb_printf("[CollectCfg] budget: rate=%luHz period=%luns dma_need=%luns(%s) poll_need=%luns(%s) ch=%u -> %s\r\n",
+               (unsigned long)sample_rate,
+               (unsigned long)budget.period_ns,
+               (unsigned long)budget.dma_need_ns,
+               (budget.dma_ok != 0U) ? "OK" : "OVER",
+               (unsigned long)budget.poll_need_ns,
+               (budget.poll_ok != 0U) ? "OK" : "OVER",
+               (unsigned int)g_enabled_ch_cnt,
+               (g_adc_collect_mode == ADC_COLLECT_MODE_DMA) ? "DMA" : "POLL");
+
     return (AdcCollectMode)g_adc_collect_mode;
 }
 

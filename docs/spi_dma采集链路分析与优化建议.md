@@ -338,3 +338,54 @@ CONVST↑ → 1100×NOP → for spi: ads8319_read_daisy_chain_fast() → spi_rea
 - `g_ida_ch_rate[]` 中被注释的 131072 / 204800 / 256000 三档，可在 SPI4 提频与流水化后对 3 通道逐步放开。
 
 结论：3 通道场景下 **102.4 kHz 可稳定使用**，实用上限约 **150–200 kHz**（依赖是否消除 CONVST 等待）；>250 kHz 需把 CONVST 与 DMA 启动进一步硬件化。
+
+---
+
+## 7. 已实施的优化（DMA 精简 + 超限自动回退 Polling）
+
+### 7.1 DMA 路径精简（`spi.c` / `gtim.c`）
+
+| 改动 | 位置 | 效果 |
+|---|---|---|
+| 用直接写 GPDMA 寄存器装载替代 `HAL_DMA_Start_IT` | `spi_dma_arm_rx/arm_tx` | 去掉 HAL 锁、状态检查与逐项配置，帧内 3 路并发启动 |
+| **TX 改用 GPDMA 发送**（占位缓冲 0x00） | `spi_dma_arm_tx` + `TXDMAEN` | 去掉 ISR 内 16 字节 TXP 推送循环；SPI4 是 limited 实例（TX FIFO 仅 8B），原方式在 12.5MHz 下会于 ISR 忙等约 5µs |
+| 帧间不再全套 teardown | `spi_rx_frame_done` | 正常完成只清 `RXDMAEN/TXDMAEN` 与标志，保留 SPE，仅改写 TSIZE 时短暂关/开 SPE |
+| 移除启动前的 RX cache 失效 | `spi_read_write_dma_start` | 每帧少 3 次 cache 失效，仅在 DMA 完成后按 32B 行失效一次 |
+| `spi_rx_buffer` 行宽改为 32B 对齐 | `ads8319.h/.c`、`gtim.c` | 消除 SPI0/SPI1 共用 cache line 的伪共享 |
+| 精简 GPDMA 通道中断 | `spi_rx_dma_irq_handler` | 跳过 `HAL_DMA_IRQHandler` 全局标志/多分支判断，只处理 TC 与错误标志 |
+| **修正中止路径** | `spi_dma_stop` / `spi_dma_abort_channel` | 替换空桩 `HAL_SPI_DMAStop`，显式复位 TX/RX 通道并恢复 SPI 句柄 READY（原实现通道停在 BUSY 后永久失败） |
+| 停采/重配加临界区 | `gtim_timx_stop` | 关中断后中止在途帧，避免与 DMA ISR 竞争 |
+| 帧卡死看门狗 | TIM2 ISR | 连续 2 个节拍 DMA 未完成则强制 abort，避免 TX 通道错误无中断导致永久卡死 |
+| `__REV16` 字节交换 | `gtim_copy_rx_to_adc_buf` | 半字读取后单指令交换 |
+| 环形缓冲改 SPSC 无锁 | `CircularBuffer.c/.h` | `head/tail` 单写单读、2 的幂掩码、溢出丢新并累加 `g_cb_overflow_cnt` |
+| CONVST 等待改 DWT 精确 3µs | `ads8319_start_convst` | 原 900 次 NOP 约 4.5–6µs；ADS8319 为 500kSPS 器件（t_conv<2µs），3µs 留足余量，宏 `ADS8319_CONV_WAIT_NS` 可调 |
+| 修正 `spi_read_write_halfword_fast` | `spi.c` | 补 TSIZE/CSTART、DSIZE 在 SPE=0 下切换、不再改 MBR |
+
+### 7.2 动态 DMA 极限与 Polling 回退（`collector_processor.c`）
+
+模式不再由固定常量 `ADC_DMA_MAX_RATE` 决定，而是按当前通道布局计算帧时间预算：
+
+```
+period_ns   = 1e9 / rate
+dma_need    = ADS8319_CONV_WAIT_NS + max(各总线移位时间) + ADC_DMA_FIXED_NS(1800)
+poll_need   = ADS8319_CONV_WAIT_NS + Σ(各总线移位时间 + 200) + ADC_POLL_FIXED_NS(800)
+判定：period * 5 >= need * 6 视为预算内（约 20% 余量）
+```
+
+- `AdcCollectorMatchSampleRate()`：`dma_ok || poll_ok` 才接受，否则打印预算并拒绝；
+- `AdcCollectorSelectMode()`：**DMA 预算内优先走 DMA；超出 DMA 极限且通道数 ≤3 且 Polling 预算内 → 回退 Polling**；两者都超出则拒绝；
+- 每次配置打印 `[CollectCfg] budget: period/dma_need/poll_need/模式`，便于现场核对；
+- `g_ida_ch_rate[]` 放开 131072 Hz（3 通道）：每总线 1 片时走 DMA，同一总线 3 片（如 ch0/3/6）时超出 DMA 极限、自动回退 Polling。
+
+当前参数下典型判定（SPI1/2=30MHz、SPI4=12.5MHz）：
+
+| 配置 | 周期 | dma_need | 判定 |
+|---|---|---|---|
+| 24ch（8/8/8）@25.6k | 39.06µs | 15.04µs | DMA |
+| 24ch @51.2k | 19.53µs | 15.04µs | DMA（余量约 30%） |
+| 24ch @65.536k | 15.26µs | 15.04µs | 拒绝（>3 通道不能回退 Polling） |
+| 12ch（4/4/4）@65.536k | 15.26µs | 9.92µs | DMA |
+| 12ch @102.4k | 9.77µs | 9.92µs | 拒绝 |
+| 3ch 每总线 1 片 @102.4k | 9.77µs | 6.08µs | DMA（原实现走 Polling） |
+| 3ch 每总线 1 片 @131.072k | 7.63µs | 6.08µs | DMA |
+| 3ch 同总线（ch0/3/6）@131.072k | 7.63µs | 6.40µs（poll 5.60µs） | 超 DMA 极限 → **Polling** |

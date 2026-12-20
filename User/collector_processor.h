@@ -29,6 +29,8 @@
 #define ADC_CH_ENABLED_MAX ADC_CH_TOTAL     // 最大使能通道数
 
 /* ADC数据结构 */
+/* 已弃用：模式不再按固定采样率阈值切换，改为按“帧时间预算”动态判定 DMA / Polling，
+ * 见 collector_processor.c 中 adc_collect_budget()。保留宏仅为兼容旧引用。 */
 #define ADC_DMA_MAX_RATE 25600U
 #define ADC_POLL_MAX_CHANNELS 3U
 
