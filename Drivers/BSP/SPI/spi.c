@@ -103,7 +103,11 @@ void spi_init(unsigned int spi_periph)
     g_spi_handle[idx].Init.NSS = SPI_NSS_SOFT;
     g_spi_handle[idx].Init.NSSPMode = SPI_NSS_PULSE_DISABLE;
     g_spi_handle[idx].Init.MasterKeepIOState = SPI_MASTER_KEEP_IO_STATE_ENABLE;
-    g_spi_handle[idx].Init.BaudRatePrescaler = SPI_BAUDRATEPRESCALER_8;
+    /* SPI1/SPI2 内核时钟 240MHz(/8=30MHz)；SPI4 内核时钟 100MHz，
+     * 分频改为 /4 得到 25MHz（原 /8 仅 12.5MHz，是 24 通道吞吐瓶颈）。
+     * 25MHz 低于 ADS8319 的 50MHz SCLK 上限，且低于同链路 SPI1/2 的 30MHz。 */
+    g_spi_handle[idx].Init.BaudRatePrescaler =
+        (idx == 2U) ? SPI_BAUDRATEPRESCALER_4 : SPI_BAUDRATEPRESCALER_8;
     g_spi_handle[idx].Init.FirstBit = SPI_FIRSTBIT_MSB;
     g_spi_handle[idx].Init.TIMode = SPI_TIMODE_DISABLE;
     g_spi_handle[idx].Init.CRCCalculation = SPI_CRCCALCULATION_DISABLE;

@@ -78,7 +78,7 @@ while(1) {
 `sys_stm32_clock_init(300, 6, 2)`：HSE 24 MHz → PLL1 VCO 1200 MHz → SYSCLK 600 MHz，HCLK 300 MHz，APB1 150 MHz（定时器 ×2 = **TIM2 300 MHz**）。
 - SPI1：PLL1Q = 240 MHz，`spi_init` 预分频 8 → **30 MHz**
 - SPI2（代码里是 SPI2）：PLL1Q = 240 MHz → **30 MHz**
-- SPI3（代码里是 SPI4）：PLL2Q = 100 MHz → **12.5 MHz**
+- SPI3（代码里是 SPI4）：PLL2Q = 100 MHz，`spi_init` 预分频已由 8 改为 4 → **25 MHz**（原 12.5 MHz）
 - SPI 配置：Master、2-Line、8 bit、CPOL=0、CPHA=2EDGE、NSS 软件、MSB。
 
 ---
@@ -377,15 +377,15 @@ poll_need   = ADS8319_CONV_WAIT_NS + Σ(各总线移位时间 + 200) + ADC_POLL_
 - 每次配置打印 `[CollectCfg] budget: period/dma_need/poll_need/模式`，便于现场核对；
 - `g_ida_ch_rate[]` 放开 131072 Hz（3 通道）：每总线 1 片时走 DMA，同一总线 3 片（如 ch0/3/6）时超出 DMA 极限、自动回退 Polling。
 
-当前参数下典型判定（SPI1/2=30MHz、SPI4=12.5MHz）：
+当前参数下典型判定（SPI1/2=30MHz、SPI4=25MHz，SPI4 已由 /8 改为 /4）：
 
 | 配置 | 周期 | dma_need | 判定 |
 |---|---|---|---|
-| 24ch（8/8/8）@25.6k | 39.06µs | 15.04µs | DMA |
-| 24ch @51.2k | 19.53µs | 15.04µs | DMA（余量约 30%） |
-| 24ch @65.536k | 15.26µs | 15.04µs | 拒绝（>3 通道不能回退 Polling） |
-| 12ch（4/4/4）@65.536k | 15.26µs | 9.92µs | DMA |
-| 12ch @102.4k | 9.77µs | 9.92µs | 拒绝 |
-| 3ch 每总线 1 片 @102.4k | 9.77µs | 6.08µs | DMA（原实现走 Polling） |
-| 3ch 每总线 1 片 @131.072k | 7.63µs | 6.08µs | DMA |
+| 24ch（8/8/8）@25.6k | 39.06µs | 9.92µs | DMA |
+| 24ch @51.2k | 19.53µs | 9.92µs | DMA（余量约 39%） |
+| 24ch @65.536k | 15.26µs | 9.92µs | DMA |
+| 24ch @102.4k | 9.77µs | 9.92µs | 拒绝 |
+| 12ch（4/4/4）@102.4k | 9.77µs | 7.36µs | DMA |
+| 6ch（2/2/2）@131.072k | 7.63µs | 6.08µs | DMA |
+| 3ch 每总线 1 片 @131.072k | 7.63µs | 5.44µs | DMA（原实现走 Polling） |
 | 3ch 同总线（ch0/3/6）@131.072k | 7.63µs | 6.40µs（poll 5.60µs） | 超 DMA 极限 → **Polling** |

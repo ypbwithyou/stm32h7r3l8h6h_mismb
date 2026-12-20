@@ -128,14 +128,14 @@ done:
 }
 
 /* ===================== 采集帧时间预算（决定 DMA / Polling 模式） =====================
- * SPI 总线时钟：SPI1/SPI2 取 PLL1Q(240MHz)/8 = 30MHz；SPI4(代码中 SPI3_SPI) 取 PLL2Q(100MHz)/8 = 12.5MHz。
+ * SPI 总线时钟：SPI1/SPI2 取 PLL1Q(240MHz)/8 = 30MHz；SPI4(代码中 SPI3_SPI) 取 PLL2Q(100MHz)/4 = 25MHz。
  * 每帧耗时 = CONVST 转换等待 + 菊花链移位时间 + 帧固定开销。
  *   DMA：三路并行移位，取最慢一路；Polling：三路顺序移位，取总和。
  * 固定开销为精简后路径的估算值（ISR 入口/退出、DMA 装载、每路完成回调、cb_write），实测后可微调。
  */
 #define ADC_SPI1_CLK_HZ          30000000UL
 #define ADC_SPI2_CLK_HZ          30000000UL
-#define ADC_SPI4_CLK_HZ          12500000UL
+#define ADC_SPI4_CLK_HZ          25000000UL
 #define ADC_DMA_FIXED_NS         1800UL
 #define ADC_POLL_FIXED_NS        800UL
 #define ADC_POLL_BUS_OVERHEAD_NS 200UL
