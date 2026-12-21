@@ -322,7 +322,10 @@ USBD_StatusTypeDef USBD_LL_Init(USBD_HandleTypeDef *pdev)
         /* ÅäÖÃ½ÓÊÕ¡¢·¢ËÍFiFo */
         HAL_PCDEx_SetRxFiFo(&g_pcd_handle, 0x200);
         HAL_PCDEx_SetTxFiFo(&g_pcd_handle, 0, 0x40);
-        HAL_PCDEx_SetTxFiFo(&g_pcd_handle, 1, 0x80);
+                /* TX FIFO1: 512B(=1 HS max pkt, FIFO often empty -> host NAK gaps)
+         * -> 1.25KB (0x140 words): 3-4 packets of slack absorb DataIn IRQ latency.
+         * Total FIFO budget: RX 0x200 + TX0 0x40 + TX1 0x140 = 0x380 words. */
+        HAL_PCDEx_SetTxFiFo(&g_pcd_handle, 1, 0x140);
     }
 
     return USBD_OK;

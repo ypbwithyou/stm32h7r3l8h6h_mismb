@@ -2472,7 +2472,10 @@ send_reply:
  *   MCU --[DVS_FILE_DOWNLOAD_STOP_OK  + FileDownloadStopReply ]--> PC
  * ========================================================================== */
 
-#define DOWNLOAD_PACK_SIZE_DEFAULT (4096U) /* 默认每包字节数 */
+#define DOWNLOAD_PACK_SIZE_DEFAULT (8192U) /* 8KB/包：帧开销 2.48%→1.25%，帧间隙摊薄×2。
+                                            * g_download_buf/tx_buf 已按 MAX(8192) 分配零新增 RAM；
+                                            * g_tx_packet(HyperRAM 堆 ~12.7KB) 容得下 8296B 帧；
+                                            * PC 端全程按 packHead.packSize 泛化处理，无需改动。 */
 #define DOWNLOAD_PACK_SIZE_MAX (8192U)     /* 最大每包字节数 */
 
 /* 下载会话状态 */
