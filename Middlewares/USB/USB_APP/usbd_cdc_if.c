@@ -220,10 +220,14 @@ USBD_CDC_ItfTypeDef USBD_CDC_fops =
  * 否则上一帧在线上被撕裂（PC 端 CRC32 mismatch / 重传风暴根因）。 */
 void usbd_cdc_tx_wait(void)
 {
-    uint16_t timeout = USBD_CDC_TX_TIMROUT;
+    /* 50µs 细粒度轮询：HS 下 4KB 线时仅 ~1ms，delay_ms(1) 的量化会把
+     * 发送周期撑到 ~2ms（直连 4.25→2MB/s 的根因）。细轮询把等待过冲
+     * 压到 ≤50µs，CRC/预读得以与在途传输完全重叠。
+     * 上限仍为 USBD_CDC_TX_TIMROUT(200ms) = 4000 次轮询。 */
+    uint16_t timeout = (uint16_t)(USBD_CDC_TX_TIMROUT * 20U); /* 200ms / 50µs */
     while ((g_usbd_cdc_tx_done != 1) && (--timeout != 0))
     {
-        delay_ms(1);
+        delay_us(50);
     }
 }
 
