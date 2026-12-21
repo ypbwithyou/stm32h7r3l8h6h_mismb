@@ -12,6 +12,11 @@
 #define RX_BUFFER_SIZE                       TOTAL_DATA_BYTES                           // 接收缓冲区大小(字节)
 #define TRANSFERS_PER_BUFFER                (RX_BUFFER_SIZE / TOTAL_DATA_BYTES)         // 每个缓冲区可容纳的传输次数
 
+/* CONVST 拉高后的转换等待时间（ns），由 DWT->CYCCNT 精确计时。
+ * 原 900 次 __NOP 循环约 4.5~6us；请按 ADS8319 手册 t_conv(max) 留 20~30% 余量设置，
+ * 上板验证读回数据正确后可继续收紧。 */
+#define ADS8319_T_CONV_NS                   1500U
+
 
 /* 共用引脚配置：CONVST(PB0)*/
 #define ADS8319_CONVST_GPIO                 GPIOB
@@ -42,6 +47,7 @@ extern unsigned char spi_tx_buffer[TOTAL_DATA_BYTES];  // SPI发送缓冲区
 void ads8319_spi_gpio_init(unsigned int spi_periph);
 void ads8319_common_gpio_init(void);
 void ads8319_start_convst(void);
+void ads8319_delay_ns(uint32_t ns);
 void ads8319_stop_transfer(void);
 void ads8319_read_daisy_chain(unsigned int spi_periph, uint16_t *adc_data);
 //void ads8319_read_daisy_chain(unsigned int spi_periph);

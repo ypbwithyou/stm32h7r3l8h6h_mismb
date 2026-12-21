@@ -37,14 +37,50 @@ void ads8319_spi_gpio_init(unsigned int spi_periph)
     spi_init(spi_periph);
 }
 
+static void ads8319_dwt_ensure_enabled(void)
+{
+    if ((CoreDebug->DEMCR & CoreDebug_DEMCR_TRCENA_Msk) == 0U)
+    {
+        CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
+        __DSB();
+    }
+    if ((DWT->CTRL & DWT_CTRL_CYCCNTENA_Msk) == 0U)
+    {
+        DWT->CYCCNT = 0U;
+        __DSB();
+        DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
+    }
+}
+
+/* 基于 DWT->CYCCNT 的纳秒级忙等，精度约 1 个 CPU 周期（600MHz 下 ~1.7ns） */
+void ads8319_delay_ns(uint32_t ns)
+{
+    uint32_t cycles;
+    uint32_t start;
+
+    if (ns == 0U)
+    {
+        return;
+    }
+
+    ads8319_dwt_ensure_enabled();
+
+    cycles = (uint32_t)(((uint64_t)ns * (SystemCoreClock / 1000000U)) / 1000U);
+    if (cycles == 0U)
+    {
+        return;
+    }
+
+    start = DWT->CYCCNT;
+    while ((int32_t)(DWT->CYCCNT - start) < (int32_t)cycles)
+    {
+    }
+}
+
 void ads8319_start_convst(void)
 {
     ADS8319_CONVST_HIGH();
-
-    for (uint16_t i = 0; i < 900U; i++)
-    {
-        __NOP();
-    }
+    ads8319_delay_ns(ADS8319_T_CONV_NS);
 }
 
 void ads8319_stop_transfer(void)

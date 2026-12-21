@@ -108,11 +108,7 @@ static void gtim_copy_rx_to_adc_buf(uint8_t spi_idx)
 static void gtim_collect_frame_polling(void)
 {
     ADS8319_CONVST_HIGH();
-
-    for (uint16_t i = 0; i < 1100U; i++)
-    {
-        __NOP();
-    }
+    ads8319_delay_ns(ADS8319_T_CONV_NS);
 
     for (uint8_t spi = 0U; spi < SPI_NUM; spi++)
     {
