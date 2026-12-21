@@ -231,6 +231,11 @@ void usbd_cdc_tx_wait(void)
     }
 }
 
+uint8_t usbd_cdc_tx_busy(void)
+{
+    return (g_usbd_cdc_tx_done == 1) ? 0U : 1U;
+}
+
 void usbd_cdc_transmit(uint8_t *data, uint32_t len)
 {
     uint8_t status;
@@ -264,6 +269,13 @@ void usbd_cdc_transmit(uint8_t *data, uint32_t len)
 void usb_printf(char *fmt, ...)
 {
     va_list ap;
+
+    /* 上一帧仍在途时直接丢弃本条日志：主机端读得慢/不读时，每条日志在
+     * usbd_cdc_tx_wait() 里会阻塞 200ms，使能配置阶段几十条日志会表现为“卡死”。 */
+    if (usbd_cdc_tx_busy() != 0U)
+    {
+        return;
+    }
 
     va_start(ap, fmt);
     vsprintf((char *)g_usbd_cdc_printf_buffer, fmt, ap);

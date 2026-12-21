@@ -31,7 +31,13 @@
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
-
+/* 故障现场记录到 RTC 备份寄存器 BKP1~BKP7（复位后保留），随后自动复位恢复，
+ * 避免异常后 while(1) 死循环卡死；主循环启动后会读取并打印一次。 */
+#define FAULT_MAGIC       0xFA17C0DEU
+#define FAULT_TYPE_HARD   1U
+#define FAULT_TYPE_MEMMAN 2U
+#define FAULT_TYPE_BUS    3U
+#define FAULT_TYPE_USAGE  4U
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -46,12 +52,26 @@
 
 /* Private function prototypes -----------------------------------------------*/
 /* USER CODE BEGIN PFP */
-
+static void fault_record_and_reset(uint32_t fault_type);
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
 /* USER CODE BEGIN 0 */
-
+static void fault_record_and_reset(uint32_t fault_type)
+{
+  TAMP->BKP1R = FAULT_MAGIC;
+  TAMP->BKP2R = fault_type;
+  TAMP->BKP3R = SCB->CFSR;
+  TAMP->BKP4R = SCB->HFSR;
+  TAMP->BKP5R = SCB->BFAR;
+  TAMP->BKP6R = SCB->MMFAR;
+  TAMP->BKP7R = __get_MSP();
+  __DSB();
+  NVIC_SystemReset();
+  while (1)
+  {
+  }
+}
 /* USER CODE END 0 */
 
 /* External variables --------------------------------------------------------*/
@@ -84,7 +104,7 @@ void NMI_Handler(void)
 void HardFault_Handler(void)
 {
   /* USER CODE BEGIN HardFault_IRQn 0 */
-
+  fault_record_and_reset(FAULT_TYPE_HARD);
   /* USER CODE END HardFault_IRQn 0 */
   while (1)
   {
@@ -99,7 +119,7 @@ void HardFault_Handler(void)
 void MemManage_Handler(void)
 {
   /* USER CODE BEGIN MemoryManagement_IRQn 0 */
-
+  fault_record_and_reset(FAULT_TYPE_MEMMAN);
   /* USER CODE END MemoryManagement_IRQn 0 */
   while (1)
   {
@@ -114,7 +134,7 @@ void MemManage_Handler(void)
 void BusFault_Handler(void)
 {
   /* USER CODE BEGIN BusFault_IRQn 0 */
-
+  fault_record_and_reset(FAULT_TYPE_BUS);
   /* USER CODE END BusFault_IRQn 0 */
   while (1)
   {
@@ -129,7 +149,7 @@ void BusFault_Handler(void)
 void UsageFault_Handler(void)
 {
   /* USER CODE BEGIN UsageFault_IRQn 0 */
-
+  fault_record_and_reset(FAULT_TYPE_USAGE);
   /* USER CODE END UsageFault_IRQn 0 */
   while (1)
   {
@@ -186,13 +206,13 @@ void SysTick_Handler(void)
 
   /* USER CODE END SysTick_IRQn 0 */
   HAL_IncTick();
-  dwt_systick_hook();       /* ������ά��������� */
+  dwt_systick_hook();       /* ������ά��������� */
   /* USER CODE BEGIN SysTick_IRQn 1 */
 
   /* USER CODE END SysTick_IRQn 1 */
 }
 /**
- * @brief ���SysTick�ж����ȼ�
+ * @brief ���SysTick�ж����ȼ�
  */
 void sys_tick_priority_init(void)
 {

@@ -133,6 +133,13 @@ uint32_t AdcCollectorMatchSampleRate(uint32_t requested_rate, uint8_t enabled_ch
         return 0U;
     }
 
+    /* 超过 3 通道且采样率 > 25.6kHz 的配置屏蔽（采集/传输链路撑不住）：
+     * 返回 0 让上位机收到拒绝后回退到 25.6kHz 重新配置。 */
+    if ((enabled_ch_cnt > 3U) && (requested_rate > 25600U))
+    {
+        return 0U;
+    }
+
     for (uint32_t i = 0U; i < g_ida_ch_rate_count; i++)
     {
         uint32_t candidate = (uint32_t)g_ida_ch_rate[i].ch_cfg_value;

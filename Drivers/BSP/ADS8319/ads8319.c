@@ -7,7 +7,8 @@ volatile unsigned char current_rx_buffer = 0;
 volatile unsigned char ready_rx_buffer = 0;
 volatile unsigned int transfer_count = 0;
 
-unsigned char spi_rx_buffer[SPI_USED_MAX][RX_BUFFER_SIZE] __attribute__((aligned(32)));
+/* 每路独占一条 32B cache line（行距 32 字节），可单条 DCIMVAC 失效、互不干扰 */
+unsigned char spi_rx_buffer[SPI_USED_MAX][32] __attribute__((aligned(32)));
 unsigned char spi_tx_buffer[TOTAL_DATA_BYTES] __attribute__((aligned(32)));
 
 void ads8319_common_gpio_init(void)

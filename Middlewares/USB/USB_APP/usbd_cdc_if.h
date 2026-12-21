@@ -39,6 +39,7 @@ extern SlidingWindowReceiver_C g_slidingWindow_receiver;
 /* 函数声明 */
 void usbd_cdc_transmit(uint8_t *data, uint32_t len);
 void usbd_cdc_tx_wait(void); /* 等待上一帧 USB 传输完成（覆写共享发送缓冲前必须调用） */
+uint8_t usbd_cdc_tx_busy(void); /* 1 = 上一帧仍在途，调用方应跳过本次数据发送避免阻塞 */
 void usb_printf(char *fmt, ...);
 
 #endif

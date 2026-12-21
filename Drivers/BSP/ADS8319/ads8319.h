@@ -39,7 +39,7 @@
 
 
 
-extern unsigned char spi_rx_buffer[SPI_USED_MAX][RX_BUFFER_SIZE];  // SPI接收缓冲区
+extern unsigned char spi_rx_buffer[SPI_USED_MAX][32];  // SPI接收缓冲区（行距 32B，每路独占一条 cache line）
 extern unsigned char spi_tx_buffer[TOTAL_DATA_BYTES];  // SPI发送缓冲区
 
 // 函数声明

@@ -1768,6 +1768,17 @@ static uint32_t USB_CollectChCfg_Reply(uint8_t *data_in, uint32_t data_len, Fram
 
     userDataLoc += sizeof(ChannelTableHeader);
 
+    /* 通道数上限保护：防止上位机下发异常通道数时越界读 ChannelTableElem、
+     * 越界写 g_enabled_chs[]，导致内存被踩后 HardFault/卡死。 */
+    if ((channelTableHeader->nTotalChannelNum <= 0) ||
+        (channelTableHeader->nTotalChannelNum > ADC_CH_TOTAL))
+    {
+        usb_printf("[CollectCfg] rejected: invalid nTotalChannelNum=%d (max %u)\r\n",
+                   (int)channelTableHeader->nTotalChannelNum,
+                   (unsigned int)ADC_CH_TOTAL);
+        return PackReplyWithoutDatasParam(DVSARM_CSP_START_OK, -1);
+    }
+
     // ---------------------通道信息----------------------------
     if (data_len < userDataLoc + (sizeof(ChannelTableElem) * channelTableHeader->nTotalChannelNum))
     {
@@ -1801,7 +1812,10 @@ static uint32_t USB_CollectChCfg_Reply(uint8_t *data_in, uint32_t data_len, Fram
         if (ch_id >= 0 && ch_id < ADC_CH_TOTAL)
         {
             g_ch_enable_mask |= (1u << ch_id);
-            g_enabled_chs[g_enabled_ch_cnt++] = (uint8_t)ch_id; // 按上位机顺序记录
+            if (g_enabled_ch_cnt < ADC_CH_TOTAL)
+            {
+                g_enabled_chs[g_enabled_ch_cnt++] = (uint8_t)ch_id; // 按上位机顺序记录
+            }
 
             uint8_t spi_idx = ch_id % SPI_NUM;
             uint8_t adc_pos = ch_id / SPI_NUM;
@@ -2092,6 +2106,9 @@ void transpose(short src[BLOCK_LEN][SPI_NUM], short dst[SPI_NUM][BLOCK_LEN])
 //     return packet_len;
 // }
 
+volatile uint32_t g_usb_disp_block_cnt = 0U;    /* 已发出的数据块数（每块 BLOCK_LEN 点/通道） */
+volatile uint32_t g_usb_disp_notready_cnt = 0U; /* 因 cb 不足一整块而跳过的次数 */
+
 static uint32_t USB_Display_Reply(uint8_t *data_in, uint32_t data_len,
                                   FrameHeadInfo *frame_head,
                                   UserDataHeadInfo *user_head)
@@ -2110,12 +2127,22 @@ static uint32_t USB_Display_Reply(uint8_t *data_in, uint32_t data_len,
         return 0;
     }
 
+    /* 上一帧 12KB 数据仍在途时直接跳过本圈，不阻塞等 200ms：
+     * 主机端读得慢时（如 24ch@102400 超出 USB 带宽）cb 只会溢出丢点，
+     * 主循环仍可继续响应停止/配置命令，不会表现为固件卡死。 */
+    if (usbd_cdc_tx_busy() != 0U)
+    {
+        g_usb_disp_notready_cnt++;
+        return 0;
+    }
+
     // 所有配置通道必须全部就绪，否则等下一次
     for (uint8_t i = 0; i < g_enabled_ch_cnt; i++)
     {
         uint8_t ch = g_enabled_chs[i];
         if (!g_cb_ch[ch] || cb_size(g_cb_ch[ch]) < (int)cb_needed)
         {
+            g_usb_disp_notready_cnt++;
             return 0; // 有通道未就绪，本次不发
         }
     }
@@ -2168,6 +2195,7 @@ static uint32_t USB_Display_Reply(uint8_t *data_in, uint32_t data_len,
     uint32_t packet_len = 0;
     pack_data((uint8_t *)user_data, send_len,
               &reply_user_head, &reply_frame_head, &packet_len);
+    g_usb_disp_block_cnt++;
 
     return packet_len;
 }

@@ -5,7 +5,6 @@
 
 extern SPI_HandleTypeDef g_spi_handle[3];
 extern DMA_HandleTypeDef g_spi_dma_rx_handle[3];
-extern DMA_HandleTypeDef g_spi_dma_tx_handle[3];
 
 /******************************************************************************************/
 #define SPI_USED_MAX                    3
@@ -79,6 +78,8 @@ unsigned char spi_read_ads8319_chain_fast(unsigned int spi_periph, uint16_t *adc
 
 HAL_StatusTypeDef spi_read_write_dma_start(unsigned int spi_periph, const uint8_t *txdata, uint8_t *rxdata, uint16_t size);
 void spi_dma_stop(unsigned int spi_periph);
+uint8_t spi_dma_rx_poll_done(unsigned int spi_periph, uint32_t max_loops);
+void spi_dma_rx_poll_finish(unsigned int spi_periph);
 uint8_t spi_get_index(unsigned int spi_periph);
 unsigned int spi_get_periph_from_instance(SPI_TypeDef *instance);
 

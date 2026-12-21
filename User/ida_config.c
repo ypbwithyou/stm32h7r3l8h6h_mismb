@@ -1211,6 +1211,45 @@ int8_t app_processor(void)
         // ----------------------------------------------------------------------
         t_now = HAL_GetTick();
 
+        /* 上次异常复位原因上报（HardFault/MemManage/BusFault/UsageFault 由 it.c 记录到 RTC 备份寄存器） */
+        {
+            static uint8_t s_fault_reported = 0U;
+            if ((s_fault_reported == 0U) && (t_now > 3000U))
+            {
+                if (TAMP->BKP1R == 0xFA17C0DEUL)
+                {
+                    if (usbd_cdc_tx_busy() == 0U)
+                    {
+                        usb_printf("[Fault] type=%lu CFSR=%08lX HFSR=%08lX BFAR=%08lX MMFAR=%08lX MSP=%08lX\r\n",
+                                   (unsigned long)TAMP->BKP2R,
+                                   (unsigned long)TAMP->BKP3R,
+                                   (unsigned long)TAMP->BKP4R,
+                                   (unsigned long)TAMP->BKP5R,
+                                   (unsigned long)TAMP->BKP6R,
+                                   (unsigned long)TAMP->BKP7R);
+                        TAMP->BKP1R = 0U;
+                        s_fault_reported = 1U;
+                    }
+                }
+                else
+                {
+                    s_fault_reported = 1U;
+                }
+            }
+        }
+
+        /* 采集异常保护：DMA 连续失败达到阈值时 ISR 已停后续节拍，这里自动停止采集并上报，
+         * 避免系统停在一个“看似运行、实际不出数”的状态。重新配置使能即可恢复。 */
+        if ((g_IdaSystemStatus.st_dev_run.run_flag == 1U) &&
+            (gtim_dma_fail_streak_get() >= GTIM_DMA_MAX_FAIL_STREAK))
+        {
+            g_IdaSystemStatus.st_dev_run.run_flag = 0U;
+            AdcCollectorContrl(0U);
+            AdcCbClear();
+            usb_printf("[AdcGuard] DMA failed %u frames in a row, acquisition stopped\r\n",
+                       (unsigned int)gtim_dma_fail_streak_get());
+        }
+
         t_off = t_now - t_last;
         // 系统指示灯控制
         if (t_off > 100)
@@ -1251,6 +1290,56 @@ int8_t app_processor(void)
         }
 
         USB_Display_All(g_IdaSystemStatus.st_dev_run.run_flag);
+
+#if ADC_DMA_STATS_DEBUG
+        /* 每秒打印一次采集/发送诊断统计（定位 102.4k 掉点来源） */
+        {
+            static uint32_t s_dbg_tick_ms = 0U;
+            static uint32_t s_dbg_cyc = 0U;
+            static uint32_t s_dbg_loop_max = 0U;
+            static uint32_t s_dbg_prev_tick = 0U;
+            static uint32_t s_dbg_prev_overrun = 0U;
+            static uint32_t s_dbg_prev_finish = 0U;
+            static uint32_t s_dbg_prev_abort = 0U;
+            static uint32_t s_dbg_prev_ovf = 0U;
+            static uint32_t s_dbg_prev_blk = 0U;
+            static uint32_t s_dbg_prev_notready = 0U;
+            uint32_t now_ms = HAL_GetTick();
+            uint32_t now_cyc = DWT->CYCCNT;
+            uint32_t loop_cyc = now_cyc - s_dbg_cyc;
+
+            s_dbg_cyc = now_cyc;
+            if (loop_cyc > s_dbg_loop_max)
+            {
+                s_dbg_loop_max = loop_cyc;
+            }
+
+            if ((uint32_t)(now_ms - s_dbg_tick_ms) >= 1000U)
+            {
+                gtim_dma_stats_t st;
+                gtim_dma_stats_get(&st);
+                s_dbg_tick_ms = now_ms;
+                usb_printf("[AdcStat] tick=%lu overrun=%lu finish=%lu abort=%lu sfail=%lu blk=%lu notready=%lu ovf=%lu loopmax=%luus\r\n",
+                           (unsigned long)(st.tick - s_dbg_prev_tick),
+                           (unsigned long)(st.overrun - s_dbg_prev_overrun),
+                           (unsigned long)(st.finish - s_dbg_prev_finish),
+                           (unsigned long)(st.abort - s_dbg_prev_abort),
+                           (unsigned long)st.start_fail,
+                           (unsigned long)(g_usb_disp_block_cnt - s_dbg_prev_blk),
+                           (unsigned long)(g_usb_disp_notready_cnt - s_dbg_prev_notready),
+                           (unsigned long)(g_cb_overflow_cnt - s_dbg_prev_ovf),
+                           (unsigned long)(s_dbg_loop_max / (SystemCoreClock / 1000000U)));
+                s_dbg_prev_tick = st.tick;
+                s_dbg_prev_overrun = st.overrun;
+                s_dbg_prev_finish = st.finish;
+                s_dbg_prev_abort = st.abort;
+                s_dbg_prev_ovf = g_cb_overflow_cnt;
+                s_dbg_prev_blk = g_usb_disp_block_cnt;
+                s_dbg_prev_notready = g_usb_disp_notready_cnt;
+                s_dbg_loop_max = 0U;
+            }
+        }
+#endif
 
         IdaProcessor();
     }

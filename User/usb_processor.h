@@ -13,6 +13,10 @@ void SystemStatusInit(void);
 
 void USB_Display_All(uint32_t run_flag);
 
+/* 数据块发送计数（诊断用）：已发送块数 / 因缓冲不足跳过的次数 */
+extern volatile uint32_t g_usb_disp_block_cnt;
+extern volatile uint32_t g_usb_disp_notready_cnt;
+
 void IdaProcessor(void);
 
 void on_frame(uint8_t *frame, uint32_t frame_len);

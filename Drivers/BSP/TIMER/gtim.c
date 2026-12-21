@@ -6,6 +6,13 @@
 
 #include <string.h>
 
+/* 帧内轮询 DMA 完成的最大循环次数（每圈 ~5 个 CPU 周期，4000 圈 ≈ 33µs @600MHz，
+ * 仅作异常兜底；正常最慢一路 24ch SPI4 = 16B@25MHz ≈ 5.1µs） */
+#define GTIM_DMA_POLL_LOOPS 4000U
+/* 过载保护：单帧 ISR 耗时 >= 帧周期记为过载，连续 4 帧过载则主动跳过 1 帧，
+ * 把完整帧周期让给主循环，避免 ISR 连续占满 CPU 导致主循环饿死（表现为固件卡死）。 */
+#define GTIM_ISR_OVERLOAD_STREAK 4U
+
 TIM_HandleTypeDef g_gtimx_handle = {0};
 TIM_HandleTypeDef g_timx_ticks_handle = {0};
 
@@ -32,6 +39,12 @@ static uint8_t g_write_ch[ADC_CH_TOTAL];
 static uint8_t g_write_cnt = 0U;
 static uint32_t g_map_cached_mask = 0xFFFFFFFFUL;
 static uint8_t g_map_cached_spi_cnt[SPI_NUM] = {0xFFU, 0xFFU, 0xFFU};
+/* 帧周期对应的 CPU 周期数（TIM2=300MHz、CPU=600MHz，故乘 2），用于 ISR 过载判定 */
+static uint32_t s_isr_frame_cycles = 0U;
+static uint8_t s_isr_overload_streak = 0U;
+static uint8_t s_isr_skip_next = 0U;
+static volatile uint32_t g_isr_overload_count = 0U;
+static volatile uint32_t g_isr_skip_count = 0U;
 
 static void gtim_rebuild_write_map_if_needed(void);
 static uint8_t gtim_dma_size_bytes(uint8_t spi_idx);
@@ -40,6 +53,8 @@ static void gtim_abort_frame_from_isr(void);
 static void gtim_copy_rx_to_adc_buf(uint8_t spi_idx);
 static void gtim_invalidate_spi_rx_cache(uint8_t spi_idx, uint8_t bytes);
 static void gtim_collect_frame_polling(void);
+static void gtim_dma_frame_from_isr(void);
+static uint32_t gtim_calc_frame_cycles(uint16_t arr, uint16_t psc);
 
 static void gtim_rebuild_write_map_if_needed(void)
 {
@@ -132,6 +147,17 @@ static void gtim_collect_frame_polling(void)
     }
 }
 
+static uint32_t gtim_calc_frame_cycles(uint16_t arr, uint16_t psc)
+{
+    uint64_t cycles = (uint64_t)((uint32_t)arr + 1U) * ((uint32_t)psc + 1U) * 2U; /* TIM2 300MHz, CPU 600MHz */
+
+    if (cycles > 0xFFFFFFFFULL)
+    {
+        cycles = 0xFFFFFFFFULL;
+    }
+    return (uint32_t)cycles;
+}
+
 static void gtim_finish_frame_from_isr(void)
 {
     ads8319_stop_transfer();
@@ -176,6 +202,28 @@ static void gtim_abort_frame_from_isr(void)
     g_dma_busy = 0U;
 }
 
+void gtim_dma_stats_get(gtim_dma_stats_t *out)
+{
+    if (out == NULL)
+    {
+        return;
+    }
+    out->tick = g_gtim_it_counts;
+    out->overrun = g_isr_overrun_count;
+    out->finish = g_dma_finish_count;
+    out->abort = g_dma_abort_count;
+    out->start_fail = g_dma_start_fail_count;
+    out->fail_streak = g_dma_fail_streak;
+    for (uint8_t i = 0U; i < SPI_NUM; i++)
+    {
+        out->cplt[i] = g_dma_cplt_count[i];
+        out->start_ok[i] = g_dma_start_ok_count[i];
+        out->err[i] = g_dma_error_count[i];
+    }
+    out->overload = g_isr_overload_count;
+    out->skip = g_isr_skip_count;
+}
+
 uint8_t gtim_dma_path_enabled(void)
 {
     return (AdcCollectorGetMode() == ADC_COLLECT_MODE_DMA) ? 1U : 0U;
@@ -216,6 +264,11 @@ void gtim_timx_int_init(unsigned short arr, unsigned short psc)
     g_last_error_spi = 0xFFU;
     g_last_abort_pending_mask = 0U;
     g_last_abort_done_mask = 0U;
+    s_isr_frame_cycles = gtim_calc_frame_cycles(arr, psc);
+    s_isr_overload_streak = 0U;
+    s_isr_skip_next = 0U;
+    g_isr_overload_count = 0U;
+    g_isr_skip_count = 0U;
 }
 
 void HAL_TIM_Base_MspInit(TIM_HandleTypeDef *htim)
@@ -228,25 +281,17 @@ void HAL_TIM_Base_MspInit(TIM_HandleTypeDef *htim)
     }
 }
 
-void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
+static void gtim_dma_frame_from_isr(void)
 {
-    if (htim->Instance != GTIM_TIMX)
-    {
-        return;
-    }
-
-    g_gtim_it_counts++;
-    gtim_rebuild_write_map_if_needed();
-
-    if (AdcCollectorGetMode() == ADC_COLLECT_MODE_POLLING)
-    {
-        gtim_collect_frame_polling();
-        return;
-    }
-
     if (g_dma_busy != 0U)
     {
         g_isr_overrun_count++;
+        return;
+    }
+
+    if (g_dma_fail_streak >= GTIM_DMA_MAX_FAIL_STREAK)
+    {
+        __HAL_TIM_DISABLE_IT(&g_gtimx_handle, TIM_IT_UPDATE);
         return;
     }
 
@@ -288,6 +333,101 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
     {
         ads8319_stop_transfer();
         g_dma_busy = 0U;
+        return;
+    }
+
+    /* 三路 DMA 并行搬运，帧内同步轮询 TC 标志收尾（不再用 3 个嵌套 DMA 中断：
+     * 原方案 TIM2 ISR ~3.5µs + 3 个 DMA ISR ~3~5µs 顶到 9.77µs 帧边界，导致 ~1/3 帧被跳过）。
+     * 最慢一路为 SPI4：3ch=2B@25MHz≈0.64µs，24ch=16B@25MHz≈5.12µs。
+     * RX 缓冲的 cache 失效已在 spi_read_write_dma_start() 启动前完成，此处可直接读。 */
+    for (uint8_t spi = 0U; spi < SPI_NUM; spi++)
+    {
+        if ((g_dma_pending_mask & (uint8_t)(1U << spi)) == 0U)
+        {
+            continue;
+        }
+
+        if (spi_dma_rx_poll_done((unsigned int)(spi + 1U), GTIM_DMA_POLL_LOOPS) == 0U)
+        {
+            g_dma_error_count[spi]++;
+            g_last_error_spi = spi;
+            gtim_abort_frame_from_isr();
+            return;
+        }
+
+        spi_dma_rx_poll_finish((unsigned int)(spi + 1U));
+        g_dma_cplt_count[spi]++;
+        g_dma_done_mask |= (uint8_t)(1U << spi);
+        gtim_copy_rx_to_adc_buf(spi);
+    }
+
+    ads8319_stop_transfer();
+
+    for (uint8_t i = 0U; i < g_write_cnt; i++)
+    {
+        (void)cb_write_u16(g_cb_ch[g_write_ch[i]],
+                           g_adc_buf[g_write_spi[i]][g_write_pos[i]]);
+    }
+
+    g_dma_finish_count++;
+    g_dma_pending_mask = 0U;
+    g_dma_done_mask = 0U;
+    g_dma_fail_streak = 0U;
+    g_dma_busy = 0U;
+}
+
+void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
+{
+    uint32_t t0;
+
+    if (htim->Instance != GTIM_TIMX)
+    {
+        return;
+    }
+
+    g_gtim_it_counts++;
+    gtim_rebuild_write_map_if_needed();
+
+    if (AdcCollectorGetMode() == ADC_COLLECT_MODE_POLLING)
+    {
+        gtim_collect_frame_polling();
+        return;
+    }
+
+    if (s_isr_skip_next != 0U)
+    {
+        /* 上一帧 ISR 耗时已逼近帧周期：本帧主动跳过，把完整帧周期让给主循环，
+         * 避免 ISR 连续占满 CPU 导致主循环永远得不到执行（表现为固件卡死）。 */
+        s_isr_skip_next = 0U;
+        g_isr_skip_count++;
+        return;
+    }
+
+    t0 = DWT->CYCCNT;
+    gtim_dma_frame_from_isr();
+
+    /* 过载判定：单帧 ISR 耗时 >= 帧周期（正常配置如 3ch@102400 ISR < 帧周期，不会触发）
+     * 记为过载，连续多帧过载则跳 1 帧让路 */
+    if (s_isr_frame_cycles != 0U)
+    {
+        uint32_t elapsed = DWT->CYCCNT - t0;
+        if (elapsed >= s_isr_frame_cycles)
+        {
+            if (s_isr_overload_streak < 255U)
+            {
+                s_isr_overload_streak++;
+            }
+            if (s_isr_overload_streak >= GTIM_ISR_OVERLOAD_STREAK)
+            {
+                s_isr_overload_streak = 0U;
+                s_isr_skip_next = 1U;
+                g_isr_overload_count++;
+            }
+        }
+        else
+        {
+            s_isr_overload_streak = 0U;
+        }
     }
 }
 
@@ -379,10 +519,16 @@ void gtim_timx_cfg(uint16_t arr, uint16_t psc)
     g_last_error_spi = 0xFFU;
     g_last_abort_pending_mask = 0U;
     g_last_abort_done_mask = 0U;
+    s_isr_frame_cycles = gtim_calc_frame_cycles(arr, psc);
+    s_isr_overload_streak = 0U;
+    s_isr_skip_next = 0U;
+    g_isr_overload_count = 0U;
+    g_isr_skip_count = 0U;
 }
 
 void gtim_timx_start(void)
 {
+    g_dma_fail_streak = 0U;
     __HAL_TIM_CLEAR_FLAG(&g_gtimx_handle, TIM_FLAG_UPDATE);
     __HAL_TIM_ENABLE_IT(&g_gtimx_handle, TIM_IT_UPDATE);
     __HAL_TIM_ENABLE(&g_gtimx_handle);
