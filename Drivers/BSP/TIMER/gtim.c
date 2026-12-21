@@ -128,7 +128,7 @@ static void gtim_collect_frame_polling(void)
         uint8_t spi = g_write_spi[i];
         uint8_t pos = g_write_pos[i];
         uint8_t ch = g_write_ch[i];
-        cb_write(g_cb_ch[ch], (const char *)&g_adc_buf[spi][pos], ADC_DATA_LEN);
+        (void)cb_write_u16(g_cb_ch[ch], g_adc_buf[spi][pos]);
     }
 }
 
@@ -141,14 +141,17 @@ static void gtim_finish_frame_from_isr(void)
         uint8_t spi = g_write_spi[i];
         uint8_t pos = g_write_pos[i];
         uint8_t ch = g_write_ch[i];
-        cb_write(g_cb_ch[ch], (const char *)&g_adc_buf[spi][pos], ADC_DATA_LEN);
+        (void)cb_write_u16(g_cb_ch[ch], g_adc_buf[spi][pos]);
     }
 
     g_dma_finish_count++;
-    g_dma_busy = 0U;
+    /* 先清帧状态，最后再清 busy：TIM2 ISR 优先级更高，
+     * 若 busy 先清零，新帧状态会被本 ISR 随后清掉，导致帧永远不完成。 */
     g_dma_pending_mask = 0U;
     g_dma_done_mask = 0U;
     g_dma_fail_streak = 0U;
+    __DMB();
+    g_dma_busy = 0U;
 }
 
 static void gtim_abort_frame_from_isr(void)
@@ -165,11 +168,12 @@ static void gtim_abort_frame_from_isr(void)
     }
 
     ads8319_stop_transfer();
-    g_dma_busy = 0U;
-    g_dma_pending_mask = 0U;
-    g_dma_done_mask = 0U;
     g_dma_abort_count++;
     g_dma_fail_streak++;
+    g_dma_pending_mask = 0U;
+    g_dma_done_mask = 0U;
+    __DMB();
+    g_dma_busy = 0U;
 }
 
 uint8_t gtim_dma_path_enabled(void)

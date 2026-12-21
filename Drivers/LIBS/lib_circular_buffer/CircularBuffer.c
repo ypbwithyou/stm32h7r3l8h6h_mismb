@@ -1,36 +1,39 @@
 #include "CircularBuffer.h"
 #include <string.h>
 #include <stdlib.h>
+#include "./SYSTEM/sys/sys.h"
 #include "./MALLOC/malloc.h"
 #include "collector_processor.h"
 
-// 初始化缓冲区
+// 初始化缓冲区（容量向上取整到 2 的幂）
 CircularBuffer *cb_init(int capacity)
 {
-    //    CircularBuffer *cb = (CircularBuffer*)malloc(sizeof(CircularBuffer));
-    //    if (!cb) return NULL;
-    //
-    //    cb->buffer = (char*)malloc(capacity);
-    //    if (!cb->buffer) {
-    //        free(cb);
-    //        return NULL;
-    //    }
+    CircularBuffer *cb;
+    int cap = 2;
 
-    CircularBuffer *cb = (CircularBuffer *)mymalloc(SRAMIN, sizeof(CircularBuffer));
+    if (capacity < 2)
+        capacity = 2;
+
+    while (cap < capacity)
+    {
+        cap <<= 1;
+    }
+
+    cb = (CircularBuffer *)mymalloc(SRAMIN, sizeof(CircularBuffer));
     if (!cb)
         return NULL;
 
-    cb->buffer = (char *)mymalloc(SRAMIN, capacity);
+    cb->buffer = (char *)mymalloc(SRAMIN, (uint32_t)cap);
     if (!cb->buffer)
     {
         myfree(SRAMIN, cb);
         return NULL;
     }
 
-    cb->capacity = capacity;
-    cb->size = 0;
-    cb->read_pos = 0;
-    cb->write_pos = 0;
+    cb->capacity = cap;
+    cb->mask = cap - 1;
+    cb->head = 0U;
+    cb->tail = 0U;
 
     // 裸机环境下不需要互斥锁，直接返回
     return cb;
@@ -51,7 +54,7 @@ bool cb_is_empty(CircularBuffer *cb)
 {
     if (!cb)
         return true;
-    return (cb->size == 0);
+    return (cb->head == cb->tail);
 }
 
 // 判断缓冲区是否已满
@@ -59,15 +62,21 @@ bool cb_is_full(CircularBuffer *cb)
 {
     if (!cb)
         return false;
-    return (cb->size == cb->capacity);
+    return ((uint32_t)(cb->head - cb->tail) >= (uint32_t)cb->capacity);
 }
 
 // 获取缓冲区数据量
 int cb_size(CircularBuffer *cb)
 {
+    uint32_t used;
+
     if (!cb)
         return 0;
-    return cb->size;
+
+    used = cb->head - cb->tail;
+    if (used > (uint32_t)cb->capacity)
+        used = (uint32_t)cb->capacity;
+    return (int)used;
 }
 
 // 获取缓冲区可用空间
@@ -75,162 +84,175 @@ int cb_available(CircularBuffer *cb)
 {
     if (!cb)
         return 0;
-    return cb->capacity - cb->size;
+    return cb->capacity - cb_size(cb);
 }
 
-// 清空缓冲区
+// 清空缓冲区（仅在采集停止、无并发读写时调用）
 void cb_clear(CircularBuffer *cb)
 {
     if (cb)
     {
-        cb->size = 0;
-        cb->read_pos = 0;
-        cb->write_pos = 0;
+        cb->head = 0U;
+        cb->tail = 0U;
     }
 }
 
-// 向缓冲区写入数据（支持覆盖旧数据）
+// 向缓冲区写入数据：SPSC 无锁；空间不足时丢弃本次写入并计数，绝不修改读端指针
 int cb_write(CircularBuffer *cb, const char *data, int len)
 {
-    // if (!cb || !data || len <= 0) return 0;
-
-    // // ★ 满了就丢弃新数据，绝不移动 read_pos
-    // if (len > (cb->capacity - cb->size))
-    // {
-    //     g_cb_overflow_cnt++;
-    //     return 0;
-    // }
-
-    // int first_part = cb->capacity - cb->write_pos;
-    // if (len <= first_part)
-    // {
-    //     memcpy(cb->buffer + cb->write_pos, data, len);
-    //     cb->write_pos = (cb->write_pos + len) % cb->capacity;
-    // }
-    // else
-    // {
-    //     memcpy(cb->buffer + cb->write_pos, data, first_part);
-    //     memcpy(cb->buffer, data + first_part, len - first_part);
-    //     cb->write_pos = len - first_part;
-    // }
-
-    // cb->size += len;
-    // return len;
+    uint32_t head;
+    uint32_t tail;
+    uint32_t used;
+    uint32_t pos;
+    uint32_t wlen;
 
     if (!cb || !data || len <= 0)
         return 0;
 
-    // 如果数据长度超过缓冲区容量，只保留最后capacity字节
+    // 如果数据长度超过缓冲区容量，只保留最后 capacity 字节
     if (len > cb->capacity)
     {
         data = data + (len - cb->capacity);
         len = cb->capacity;
     }
+    wlen = (uint32_t)len;
 
-    // 如果需要覆盖旧数据
-    if (len > (cb->capacity - cb->size))
+    head = cb->head;
+    tail = cb->tail;
+    used = head - tail;
+
+    if (wlen > ((uint32_t)cb->capacity - used))
     {
-        // 计算需要丢弃的旧数据长度
-        int overflow = len - (cb->capacity - cb->size);
-
-        // 移动读指针，丢弃最旧的overflow字节
-        cb->read_pos = (cb->read_pos + overflow) % cb->capacity;
-        cb->size -= overflow;
-        if (cb->size < 0)
-            cb->size = 0;
+        g_cb_overflow_cnt++;
+        return 0;
     }
 
-    // 写入数据
-    int write_len = len;
-
-    // 分两段写入（如果需要）
-    int first_part = cb->capacity - cb->write_pos;
-    if (write_len <= first_part)
+    pos = head & (uint32_t)cb->mask;
+    if ((pos + wlen) <= (uint32_t)cb->capacity)
     {
-        // 不需要分段
-        memcpy(cb->buffer + cb->write_pos, data, write_len);
-        cb->write_pos = (cb->write_pos + write_len) % cb->capacity;
+        memcpy(cb->buffer + pos, data, wlen);
     }
     else
     {
-        // 需要分段写入
-        memcpy(cb->buffer + cb->write_pos, data, first_part);
-        memcpy(cb->buffer, data + first_part, write_len - first_part);
-        cb->write_pos = write_len - first_part;
+        uint32_t first = (uint32_t)cb->capacity - pos;
+        memcpy(cb->buffer + pos, data, first);
+        memcpy(cb->buffer, data + first, (size_t)(wlen - first));
     }
 
-    cb->size += write_len;
-    if (cb->size > cb->capacity)
-        cb->size = cb->capacity;
+    __DMB();
+    cb->head = head + wlen;
 
-    return write_len;
+    return (int)wlen;
 }
 
-// 从缓冲区读取数据
+// 专用快速写入一个 16 位样本（2 字节，小端）
+bool cb_write_u16(CircularBuffer *cb, uint16_t value)
+{
+    uint32_t head;
+    uint32_t tail;
+    uint32_t cap;
+    uint32_t pos;
+
+    if (!cb)
+        return false;
+
+    cap = (uint32_t)cb->capacity;
+    head = cb->head;
+    tail = cb->tail;
+
+    if ((head - tail) > (cap - 2U))
+    {
+        g_cb_overflow_cnt++;
+        return false;
+    }
+
+    /* head 从 0 起每次 +2，capacity 为 2 的幂（偶数），
+     * 因此 pos = head & (capacity-1) 恒为偶数且 <= capacity-2，2 字节不会跨尾。 */
+    pos = head & (uint32_t)cb->mask;
+    cb->buffer[pos] = (char)(value & 0xFFU);
+    cb->buffer[pos + 1U] = (char)((value >> 8) & 0xFFU);
+
+    __DMB();
+    cb->head = head + 2U;
+
+    return true;
+}
+
+// 从缓冲区读取数据：SPSC 无锁，只推进读端 tail
 int cb_read(CircularBuffer *cb, char *data, int len)
 {
+    uint32_t head;
+    uint32_t tail;
+    uint32_t avail;
+    uint32_t rlen;
+    uint32_t pos;
+
     if (!cb || !data || len <= 0)
         return 0;
 
-    if (cb->size == 0)
-    {
+    head = cb->head;
+    __DMB();
+    tail = cb->tail;
+    avail = head - tail;
+    if (avail == 0U)
         return 0;
-    }
 
-    // 确定实际读取长度
-    int read_len = (len > cb->size) ? cb->size : len;
+    rlen = ((uint32_t)len > avail) ? avail : (uint32_t)len;
+    pos = tail & (uint32_t)cb->mask;
 
-    // 分两段读取（如果需要）
-    int first_part = cb->capacity - cb->read_pos;
-    if (read_len <= first_part)
+    if ((pos + rlen) <= (uint32_t)cb->capacity)
     {
-        // 不需要分段
-        memcpy(data, cb->buffer + cb->read_pos, read_len);
-        cb->read_pos = (cb->read_pos + read_len) % cb->capacity;
+        memcpy(data, cb->buffer + pos, rlen);
     }
     else
     {
-        // 需要分段读取
-        memcpy(data, cb->buffer + cb->read_pos, first_part);
-        memcpy(data + first_part, cb->buffer, read_len - first_part);
-        cb->read_pos = read_len - first_part;
+        uint32_t first = (uint32_t)cb->capacity - pos;
+        memcpy(data, cb->buffer + pos, first);
+        memcpy(data + first, cb->buffer, (size_t)(rlen - first));
     }
 
-    cb->size -= read_len;
+    __DMB();
+    cb->tail = tail + rlen;
 
-    return read_len;
+    return (int)rlen;
 }
 
 // 查看缓冲区数据（不移动读指针）
 int cb_peek(CircularBuffer *cb, char *data, int len, int offset)
 {
+    uint32_t head;
+    uint32_t tail;
+    uint32_t avail;
+    uint32_t peek_len;
+    uint32_t start_pos;
+    uint32_t first;
+
     if (!cb || !data || len <= 0)
         return 0;
 
-    if (offset >= cb->size)
-    {
+    head = cb->head;
+    __DMB();
+    tail = cb->tail;
+    avail = head - tail;
+
+    if ((offset < 0) || ((uint32_t)offset >= avail))
         return 0;
-    }
 
-    // 确定实际查看长度
-    int peek_len = (len > (cb->size - offset)) ? (cb->size - offset) : len;
+    peek_len = ((uint32_t)len > (avail - (uint32_t)offset)) ? (avail - (uint32_t)offset) : (uint32_t)len;
+    start_pos = (tail + (uint32_t)offset) & (uint32_t)cb->mask;
+    first = (uint32_t)cb->capacity - start_pos;
 
-    // 计算起始位置
-    int start_pos = (cb->read_pos + offset) % cb->capacity;
-
-    // 分两段复制（如果需要）
-    int first_part = cb->capacity - start_pos;
-    if (peek_len <= first_part)
+    if (peek_len <= first)
     {
         memcpy(data, cb->buffer + start_pos, peek_len);
     }
     else
     {
-        memcpy(data, cb->buffer + start_pos, first_part);
-        memcpy(data + first_part, cb->buffer, peek_len - first_part);
+        memcpy(data, cb->buffer + start_pos, first);
+        memcpy(data + first, cb->buffer, (size_t)(peek_len - first));
     }
 
-    return peek_len;
+    return (int)peek_len;
 }
 
 // 获取缓冲区首字节（不移动读指针）
@@ -239,10 +261,9 @@ int cb_front(CircularBuffer *cb)
     if (!cb)
         return -1;
 
-    int front = -1;
-    if (cb->size > 0)
+    if (cb_size(cb) > 0)
     {
-        front = (unsigned char)cb->buffer[cb->read_pos];
+        return (unsigned char)cb->buffer[cb->tail & (uint32_t)cb->mask];
     }
-    return front;
+    return -1;
 }

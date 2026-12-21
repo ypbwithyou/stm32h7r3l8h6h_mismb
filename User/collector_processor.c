@@ -128,17 +128,9 @@ done:
 
 uint32_t AdcCollectorMatchSampleRate(uint32_t requested_rate, uint8_t enabled_ch_cnt)
 {
-    if ((requested_rate == 0U) || (enabled_ch_cnt == 0U))
+    if ((requested_rate == 0U) || (enabled_ch_cnt == 0U) || (requested_rate > ADC_DMA_MAX_RATE))
     {
         return 0U;
-    }
-
-    if (requested_rate > ADC_DMA_MAX_RATE)
-    {
-        if (enabled_ch_cnt > ADC_POLL_MAX_CHANNELS)
-        {
-            return 0U;
-        }
     }
 
     for (uint32_t i = 0U; i < g_ida_ch_rate_count; i++)
@@ -159,7 +151,9 @@ uint32_t AdcCollectorMatchSampleRate(uint32_t requested_rate, uint8_t enabled_ch
 
 AdcCollectMode AdcCollectorSelectMode(uint32_t sample_rate)
 {
-    g_adc_collect_mode = (sample_rate > ADC_DMA_MAX_RATE) ? ADC_COLLECT_MODE_POLLING : ADC_COLLECT_MODE_DMA;
+    /* 三路 SPI 全部走 DMA：采样率不再决定采集模式 */
+    (void)sample_rate;
+    g_adc_collect_mode = ADC_COLLECT_MODE_DMA;
     return (AdcCollectMode)g_adc_collect_mode;
 }
 

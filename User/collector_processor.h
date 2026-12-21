@@ -29,7 +29,8 @@
 #define ADC_CH_ENABLED_MAX ADC_CH_TOTAL     // 最大使能通道数
 
 /* ADC数据结构 */
-#define ADC_DMA_MAX_RATE 25600U
+/* 三路 SPI 统一走 DMA（不再按 25.6kHz 切 Polling）；保留该宏作为采样率上限校验 */
+#define ADC_DMA_MAX_RATE 500000U
 #define ADC_POLL_MAX_CHANNELS 3U
 
 typedef enum
