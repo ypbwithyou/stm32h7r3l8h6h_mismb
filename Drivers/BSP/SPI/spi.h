@@ -44,6 +44,11 @@ extern DMA_HandleTypeDef g_spi_dma_tx_handle[3];
 #define SPI2_MOSI_GPIO_AF               GPIO_AF5_SPI2
 #define SPI2_MOSI_GPIO_CLK_ENABLE()     do{ __HAL_RCC_GPIOC_CLK_ENABLE(); }while(0)
 
+/* SPI4 波特率分频：SPI45 内核时钟 = PLL2Q = 100MHz
+ * /4 -> 25MHz（默认，8 片菊花链留时序余量）
+ * /2 -> 50MHz（ADS8319 SCLK 上限，需确认信号完整性后再切） */
+#define SPI4_BAUD_PRESCALER             SPI_BAUDRATEPRESCALER_4
+
 /* SPI3 -> SPI4 */
 #define SPI3_SPIx                       SPI4
 #define SPI3_SPI                        3

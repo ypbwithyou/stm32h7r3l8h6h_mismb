@@ -90,7 +90,9 @@ void spi_init(unsigned int spi_periph)
     g_spi_handle[idx].Init.NSS = SPI_NSS_SOFT;
     g_spi_handle[idx].Init.NSSPMode = SPI_NSS_PULSE_DISABLE;
     g_spi_handle[idx].Init.MasterKeepIOState = SPI_MASTER_KEEP_IO_STATE_ENABLE;
-    g_spi_handle[idx].Init.BaudRatePrescaler = SPI_BAUDRATEPRESCALER_8;
+    /* SPI1/SPI2: PLL1Q 240MHz / 8 = 30MHz；SPI4: PLL2Q 100MHz / 4 = 25MHz */
+    g_spi_handle[idx].Init.BaudRatePrescaler = (idx == 2U) ? SPI4_BAUD_PRESCALER
+                                                          : SPI_BAUDRATEPRESCALER_8;
     g_spi_handle[idx].Init.FirstBit = SPI_FIRSTBIT_MSB;
     g_spi_handle[idx].Init.TIMode = SPI_TIMODE_DISABLE;
     g_spi_handle[idx].Init.CRCCalculation = SPI_CRCCALCULATION_DISABLE;
