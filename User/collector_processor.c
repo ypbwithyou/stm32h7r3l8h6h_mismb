@@ -126,16 +126,76 @@ done:
 }
 }
 
+/* 按采集帧预算与 USB 带宽预算，估算该采样率下最多能稳定开启的通道数。
+ * 采集侧按通道均匀分布在三路 SPI 估算（实际分布不均时由调用方按 max_piece 再判）。 */
+uint8_t AdcCollectorMaxChannelsForRate(uint32_t requested_rate)
+{
+    uint32_t frame_ns;
+    uint32_t max_piece;
+    uint32_t by_frame;
+    uint32_t by_usb;
+
+    if (requested_rate == 0U)
+    {
+        return 0U;
+    }
+
+    frame_ns = 1000000000UL / requested_rate;
+    if (frame_ns <= ADC_FRAME_FIXED_NS)
+    {
+        by_frame = 0U;
+    }
+    else
+    {
+        max_piece = (frame_ns - ADC_FRAME_FIXED_NS) / ADC_SPI4_PIECE_NS;
+        if (max_piece > SPI_CH_NUM)
+        {
+            max_piece = SPI_CH_NUM;
+        }
+        by_frame = max_piece * SPI_NUM;
+    }
+
+    by_usb = ADC_USB_MAX_BPS / (2UL * requested_rate);
+    if (by_usb > ADC_CH_TOTAL)
+    {
+        by_usb = ADC_CH_TOTAL;
+    }
+
+    return (uint8_t)((by_frame < by_usb) ? by_frame : by_usb);
+}
+
 uint32_t AdcCollectorMatchSampleRate(uint32_t requested_rate, uint8_t enabled_ch_cnt)
 {
+    uint32_t frame_ns;
+    uint32_t need_ns;
+    uint8_t max_piece;
+    uint8_t s;
+
     if ((requested_rate == 0U) || (enabled_ch_cnt == 0U) || (requested_rate > ADC_DMA_MAX_RATE))
     {
         return 0U;
     }
 
-    /* 超过 3 通道且采样率 > 25.6kHz 的配置屏蔽（采集/传输链路撑不住）：
-     * 返回 0 让上位机收到拒绝后回退到 25.6kHz 重新配置。 */
-    if ((enabled_ch_cnt > 3U) && (requested_rate > 25600U))
+    /* 采集侧帧预算：固定开销（已含 CONVST 1.5us、启动/轮询收尾/写 cb）+ 最慢一路移位。
+     * 最慢一路为 SPI4(25MHz)，每片 2 字节移位 640ns。
+     * 用实际通道分布的最高片数计算，避免“全部通道落在 SPI4”时被低估。 */
+    max_piece = 0U;
+    for (s = 0U; s < SPI_NUM; s++)
+    {
+        if (g_spi_adc_cnt[s] > max_piece)
+        {
+            max_piece = g_spi_adc_cnt[s];
+        }
+    }
+    frame_ns = 1000000000UL / requested_rate;
+    need_ns = ADC_FRAME_FIXED_NS + ((uint32_t)max_piece * ADC_SPI4_PIECE_NS);
+    if (need_ns > frame_ns)
+    {
+        return 0U;
+    }
+
+    /* 传输侧带宽预算：2 字节/通道/帧 */
+    if (((uint32_t)enabled_ch_cnt * 2UL * requested_rate) > ADC_USB_MAX_BPS)
     {
         return 0U;
     }

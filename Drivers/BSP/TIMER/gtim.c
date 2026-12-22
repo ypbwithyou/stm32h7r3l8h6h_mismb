@@ -45,6 +45,8 @@ static uint8_t s_isr_overload_streak = 0U;
 static uint8_t s_isr_skip_next = 0U;
 static volatile uint32_t g_isr_overload_count = 0U;
 static volatile uint32_t g_isr_skip_count = 0U;
+/* 单帧 ISR 实测最大耗时（CPU 周期），供主循环打印/调试器标定帧预算 */
+static volatile uint32_t s_isr_max_cycles = 0U;
 
 static void gtim_rebuild_write_map_if_needed(void);
 static uint8_t gtim_dma_size_bytes(uint8_t spi_idx);
@@ -222,6 +224,7 @@ void gtim_dma_stats_get(gtim_dma_stats_t *out)
     }
     out->overload = g_isr_overload_count;
     out->skip = g_isr_skip_count;
+    out->isr_max_cycles = s_isr_max_cycles;
 }
 
 uint8_t gtim_dma_path_enabled(void)
@@ -379,6 +382,7 @@ static void gtim_dma_frame_from_isr(void)
 void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
 {
     uint32_t t0;
+    uint32_t elapsed;
 
     if (htim->Instance != GTIM_TIMX)
     {
@@ -406,11 +410,17 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
     t0 = DWT->CYCCNT;
     gtim_dma_frame_from_isr();
 
+    /* 记录单帧 ISR 实测最大耗时，供标定 ADC_FRAME_FIXED_NS */
+    elapsed = DWT->CYCCNT - t0;
+    if (elapsed > s_isr_max_cycles)
+    {
+        s_isr_max_cycles = elapsed;
+    }
+
     /* 过载判定：单帧 ISR 耗时 >= 帧周期（正常配置如 3ch@102400 ISR < 帧周期，不会触发）
      * 记为过载，连续多帧过载则跳 1 帧让路 */
     if (s_isr_frame_cycles != 0U)
     {
-        uint32_t elapsed = DWT->CYCCNT - t0;
         if (elapsed >= s_isr_frame_cycles)
         {
             if (s_isr_overload_streak < 255U)
@@ -524,6 +534,7 @@ void gtim_timx_cfg(uint16_t arr, uint16_t psc)
     s_isr_skip_next = 0U;
     g_isr_overload_count = 0U;
     g_isr_skip_count = 0U;
+    s_isr_max_cycles = 0U;
 }
 
 void gtim_timx_start(void)

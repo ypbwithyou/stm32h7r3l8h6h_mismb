@@ -39,6 +39,7 @@ typedef struct
     uint32_t err[3];         /* 各 SPI 的错误回调次数 */
     uint32_t overload;       /* ISR 耗时接近帧周期、触发主动跳帧的次数 */
     uint32_t skip;           /* 为让出 CPU 给主循环而跳过的帧数 */
+    uint32_t isr_max_cycles; /* 单帧 ISR 实测最大耗时（600MHz 周期数），用于标定帧预算 */
 } gtim_dma_stats_t;
 
 void gtim_dma_stats_get(gtim_dma_stats_t *out);

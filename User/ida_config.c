@@ -1319,7 +1319,7 @@ int8_t app_processor(void)
                 gtim_dma_stats_t st;
                 gtim_dma_stats_get(&st);
                 s_dbg_tick_ms = now_ms;
-                usb_printf("[AdcStat] tick=%lu overrun=%lu finish=%lu abort=%lu sfail=%lu blk=%lu notready=%lu ovf=%lu loopmax=%luus\r\n",
+                usb_printf("[AdcStat] tick=%lu overrun=%lu finish=%lu abort=%lu sfail=%lu blk=%lu notready=%lu ovf=%lu loopmax=%luus isrmax=%luus\r\n",
                            (unsigned long)(st.tick - s_dbg_prev_tick),
                            (unsigned long)(st.overrun - s_dbg_prev_overrun),
                            (unsigned long)(st.finish - s_dbg_prev_finish),
@@ -1328,7 +1328,8 @@ int8_t app_processor(void)
                            (unsigned long)(g_usb_disp_block_cnt - s_dbg_prev_blk),
                            (unsigned long)(g_usb_disp_notready_cnt - s_dbg_prev_notready),
                            (unsigned long)(g_cb_overflow_cnt - s_dbg_prev_ovf),
-                           (unsigned long)(s_dbg_loop_max / (SystemCoreClock / 1000000U)));
+                           (unsigned long)(s_dbg_loop_max / (SystemCoreClock / 1000000U)),
+                           (unsigned long)(st.isr_max_cycles / (SystemCoreClock / 1000000U)));
                 s_dbg_prev_tick = st.tick;
                 s_dbg_prev_overrun = st.overrun;
                 s_dbg_prev_finish = st.finish;

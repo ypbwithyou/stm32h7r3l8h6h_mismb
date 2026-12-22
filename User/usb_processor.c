@@ -1918,9 +1918,10 @@ static uint32_t USB_CollectChCfg_Reply(uint8_t *data_in, uint32_t data_len, Fram
         sample_rate = AdcCollectorMatchSampleRate(sample_rate, g_enabled_ch_cnt);
         if (sample_rate == 0U)
         {
-            usb_printf("[CollectCfg] rejected: enable_cnt=%u requested=%lu exceeds mode budget\r\n",
+            usb_printf("[CollectCfg] rejected: enable_cnt=%u requested=%lu exceeds budget (max_ch=%u @ this rate)\r\n",
                        (unsigned int)g_enabled_ch_cnt,
-                       (unsigned long)requested_rate);
+                       (unsigned long)requested_rate,
+                       (unsigned int)AdcCollectorMaxChannelsForRate(requested_rate));
             return PackReplyWithoutDatasParam(DVSARM_CSP_START_OK, -1);
         }
 
