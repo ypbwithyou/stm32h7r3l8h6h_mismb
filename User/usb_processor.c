@@ -2590,11 +2590,36 @@ static uint8_t tx_buf[sizeof(SendRecordPackHead) + DOWNLOAD_PACK_SIZE_MAX]
 #define DOWNLOAD_WINDOW_PACKS   (24U)
 #define DOWNLOAD_ACK_TIMEOUT_MS (1500U)
 #define DOWNLOAD_ACK_NONE       (0xFFFFFFFFU)
+/* 重发上限：PC 取消下载后不再回 ACK/STOP，MCU 在数轮重发后自动中止会话，
+ * 避免对已无活跃会话的 PC 无限持续发送 DVS_FILE_DOWNLOAD_DATA。 */
+#define DOWNLOAD_MAX_RETRY_ROUNDS (5U)      /* ACK 停滞重发轮数上限（重发5次后仍无进展即中止，约9s） */
+#define DOWNLOAD_MAX_STOP_RESEND  (3U)      /* active=2 阶段末包重发上限（重发3次后仍无 STOP 即中止，约12s） */
 
 static uint32_t g_download_last_progress_tick;
 static UINT g_download_prefetch_bytes;      /* eMMC 预读：把读延迟与在途传输重叠 */
 static uint32_t g_download_prefetch_index;
 static bool g_download_prefetch_valid;
+static uint32_t g_download_retry_rounds;    /* 连续无 ACK 进展的重发轮数（收到新 ACK 即清零） */
+static uint32_t g_download_stop_resends;    /* active=2 阶段末包重发次数（收到 STOP 即清零） */
+
+/* 会话自中止：PC 取消/掉线导致长时间无 ACK 进展时，MCU 主动关闭会话并停止发送。
+ * 正常路径仍由 PC 发 DVS_FILE_DOWNLOAD_STOP 结束会话，这里是兜底。 */
+static void download_session_abort(const char *reason)
+{
+    if (g_download_session.active)
+    {
+        f_close(&g_download_session.fil);
+        usb_printf("[Download] Session aborted (%s): sent=%lu/%u bytes, packs=%lu\r\n",
+                   reason,
+                   (unsigned long)g_download_session.bytes_sent,
+                   (unsigned int)g_download_session.total_size,
+                   (unsigned long)g_download_session.total_packs);
+    }
+    memset(&g_download_session, 0, sizeof(g_download_session));
+    g_download_retry_rounds = 0;
+    g_download_stop_resends = 0;
+    g_download_prefetch_valid = false;
+}
 
 /* 组包并发送第 index0 包(0基) */
 static void download_tx_pack(uint32_t index0, const uint8_t *data, UINT len)
@@ -2639,7 +2664,8 @@ static void download_prefetch_next(void)
     g_download_prefetch_valid = true;
 }
 
-/* ACK 停滞重发：1.5s 无进展则重发窗口内全部未确认包；末包发出后 3s 无 STOP 重发末包 */
+/* ACK 停滞重发：1.5s 无进展则重发窗口内全部未确认包；末包发出后 3s 无 STOP 重发末包。
+ * 重发有上限：超过上限说明 PC 侧已无活跃会话（取消下载/掉线），自中止会话停止发送。 */
 static void USB_DownloadPoll(void)
 {
     if ((g_download_session.active == 1U) &&
@@ -2647,10 +2673,18 @@ static void USB_DownloadPoll(void)
          (g_download_session.acked_index + 1U)) &&
         ((HAL_GetTick() - g_download_last_progress_tick) > DOWNLOAD_ACK_TIMEOUT_MS))
     {
+        if (++g_download_retry_rounds > DOWNLOAD_MAX_RETRY_ROUNDS)
+        {
+            download_session_abort("ACK timeout, no progress");
+            return;
+        }
+
         const uint32_t first_unacked = g_download_session.acked_index + 1U;
-        usb_printf("[Download] ACK timeout, resend packs %lu..%lu\r\n",
+        usb_printf("[Download] ACK timeout, resend packs %lu..%lu (round %lu/%lu)\r\n",
                    (unsigned long)(first_unacked + 1U),
-                   (unsigned long)g_download_session.next_pack_index);
+                   (unsigned long)g_download_session.next_pack_index,
+                   (unsigned long)g_download_retry_rounds,
+                   (unsigned long)DOWNLOAD_MAX_RETRY_ROUNDS);
 
         g_download_prefetch_valid = false; /* g_download_buf 将被重读覆盖 */
         for (uint32_t i = first_unacked; i < g_download_session.next_pack_index; ++i)
@@ -2675,14 +2709,23 @@ static void USB_DownloadPoll(void)
         g_download_last_progress_tick = HAL_GetTick();
     }
 
-    /* 末包无 ACK（PC 收完直接发 STOP）：全部发出后 3s 未收到 STOP，重发末包 */
+    /* 末包无 ACK（PC 收完直接发 STOP）：全部发出后 3s 未收到 STOP，重发末包；
+     * 重发超过上限仍无 STOP，视为 PC 已取消/掉线，自中止会话 */
     if ((g_download_session.active == 2U) &&
         (g_download_session.total_packs != 0U) &&
         ((HAL_GetTick() - g_download_last_progress_tick) > 3000U))
     {
+        if (++g_download_stop_resends > DOWNLOAD_MAX_STOP_RESEND)
+        {
+            download_session_abort("STOP timeout");
+            return;
+        }
+
         const uint32_t last_index = g_download_session.total_packs - 1U;
-        usb_printf("[Download] STOP timeout, resend last pack %lu\r\n",
-                   (unsigned long)g_download_session.total_packs);
+        usb_printf("[Download] STOP timeout, resend last pack %lu (%lu/%lu)\r\n",
+                   (unsigned long)g_download_session.total_packs,
+                   (unsigned long)g_download_stop_resends,
+                   (unsigned long)DOWNLOAD_MAX_STOP_RESEND);
         if (f_lseek(&g_download_session.fil,
                     (FSIZE_t)last_index * g_download_session.pack_size) == FR_OK)
         {
@@ -2853,6 +2896,8 @@ static uint32_t USB_DownloadFileStart(uint8_t *data_in, uint32_t data_len, Frame
     /* 窗口化发送前几包（W=DOWNLOAD_WINDOW_PACKS） */
     g_download_last_progress_tick = HAL_GetTick();
     g_download_prefetch_valid = false;
+    g_download_retry_rounds = 0;
+    g_download_stop_resends = 0;
     download_window_pump();
 
     return packet_len;
@@ -2915,6 +2960,7 @@ static uint32_t USB_DownloadFileDataAck(uint8_t *data_in, uint32_t data_len, Fra
         g_download_prefetch_valid = false;
         g_download_session.active = 1U;
         g_download_last_progress_tick = HAL_GetTick();
+        g_download_retry_rounds = 0; /* 有 ACK 往来即视为有进展，清零重发计数 */
         download_window_pump();
         return 0;
     }
@@ -2928,6 +2974,7 @@ static uint32_t USB_DownloadFileDataAck(uint8_t *data_in, uint32_t data_len, Fra
     {
         g_download_session.acked_index = index0;
         g_download_last_progress_tick = HAL_GetTick();
+        g_download_retry_rounds = 0; /* 窗口有推进，清零重发计数 */
     }
 
     download_window_pump();
@@ -2952,6 +2999,9 @@ static uint32_t USB_DownloadFileStop(uint8_t *data_in, uint32_t data_len, FrameH
         usb_printf("[Download] Session closed: sent=%lu bytes\r\n",
                    g_download_session.bytes_sent);
         memset(&g_download_session, 0, sizeof(g_download_session));
+        g_download_retry_rounds = 0;
+        g_download_stop_resends = 0;
+        g_download_prefetch_valid = false;
         ret = 0; /* 成功 */
     }
     else

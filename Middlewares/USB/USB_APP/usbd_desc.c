@@ -24,7 +24,7 @@
 #define USBD_VID                    0x0483
 #define USBD_LANGID_STRING          0x409
 //#define USBD_MANUFACTURER_STRING    "STMicroelectronics"
-#define USBD_PID                    0x5741
+#define USBD_PID                    0x5740
 //#define USBD_PRODUCT_STRING         "STM32 Virtual ComPort"
 #define USBD_CONFIGURATION_STRING   "CDC Config"
 #define USBD_INTERFACE_STRING       "CDC Interface"
