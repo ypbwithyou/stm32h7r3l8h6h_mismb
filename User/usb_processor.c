@@ -53,6 +53,7 @@ FRESULT clear_file_content(const char *path);
 static uint32_t USB_DetectPeriod(void);
 
 static uint32_t USB_Connect_Reply(uint8_t *data_in, uint32_t data_len, FrameHeadInfo *frame_head, UserDataHeadInfo *user_head);
+static uint32_t USB_DetectRequest_Reply(uint8_t *data_in, uint32_t data_len, FrameHeadInfo *frame_head, UserDataHeadInfo *user_head);
 static uint32_t USB_Disconnect_Reply(uint8_t *data_in, uint32_t data_len, FrameHeadInfo *frame_head, UserDataHeadInfo *user_head);
 static uint32_t USB_DevConfig_Done(uint8_t *data_in, uint32_t data_len, FrameHeadInfo *frame_head, UserDataHeadInfo *user_head);
 static uint32_t USB_CollectChCfg_Reply(uint8_t *data_in, uint32_t data_len, FrameHeadInfo *frame_head, UserDataHeadInfo *user_head);
@@ -122,6 +123,7 @@ typedef struct
 static const USB_ProtocoItems protocol_getdata[] =
     {
         {DVS_INIT_CONNECT, USB_Connect_Reply},
+        {DVS_INIT_DETECT, USB_DetectRequest_Reply},
         {DVS_INIT_DISCONNECT, USB_Disconnect_Reply},
         {DVS_INIT_DEVCONFIG_UPDATE_Done, USB_DevConfig_Done},
         {DVS_INIT_SUB_DEVCONFIG_UPDATE_Done, USB_SubDevConfig_Update},
@@ -1386,6 +1388,32 @@ static uint32_t USB_DetectPeriod(void)
     return packet_len;
 }
 
+/* 处理PC->ARM的DVS_INIT_DETECT(0x1001)：PC「读取设备信息」是同步等待应答的
+ * （发 0x1001 后等 0x1002/0x1001/0x1004，超时 5s）。此前派发表没有本事件，
+ * 请求被静默丢弃，PC 只能碰运气等 MCU 的周期广播（未连接 5s / 已连接 20s 一次），
+ * 表现为"回读设备信息非常慢还超时"。现在收到即回 0x1002 + 设备报告载荷
+ * （与周期广播同载荷），等待方立即被唤醒。 */
+static uint32_t USB_DetectRequest_Reply(uint8_t *data_in, uint32_t data_len, FrameHeadInfo *frame_head, UserDataHeadInfo *user_head)
+{
+    (void)data_in;
+    (void)data_len;
+    (void)frame_head;
+    (void)user_head;
+
+    uint8_t send_frame[sizeof(DeviceInfo) + sizeof(SubDevicelnfo) * SUBDEV_NUM_MAX];
+    uint32_t send_len = 0;
+    build_device_report_payload(send_frame, &send_len);
+
+    FrameHeadInfo reply_frame_head = create_default_frame_head(0);
+    UserDataHeadInfo reply_user_head = create_user_data_head(DVS_INIT_DETECT_OK,
+                                                             SOURCE_TYPE_WITH_DATAS,
+                                                             DESTINATION_ARM_TO_PC,
+                                                             send_len);
+    uint32_t packet_len = 0;
+    pack_data(send_frame, send_len, &reply_user_head, &reply_frame_head, &packet_len);
+    return packet_len;
+}
+
 // 处理PC->ARM的DVS_INIT_CONNECT事件
 static uint32_t USB_Connect_Reply(uint8_t *data_in, uint32_t data_len, FrameHeadInfo *fHead, UserDataHeadInfo *userHead)
 {
@@ -1408,7 +1436,11 @@ static uint32_t USB_Connect_Reply(uint8_t *data_in, uint32_t data_len, FrameHead
 
     // 发送数据
     // IdaGetDiskSpaceKB(&g_dev_info.fTotalDiskSapce, &g_dev_info.fFreeDiskSpace);
-    test_filesystem();
+    /* 不在连接热路径里跑 test_filesystem()：它会同步做 mkdir/写读测试 +
+     * RecordDataFiles 全目录逐文件打印 + f_getfree，eMMC 上可达数秒，
+     * 把 0x1004 应答拖过 PC 工程控制面板 ensureConnected 的 2s 等待窗
+     * （透传模式下 RUN 必现"设备连接超时"）。开机自检 ida_config.c 仍保留。
+     * 另：其几十条 usb_printf 还会灌进透传链路污染 PC 帧流。 */
     build_device_report_payload(send_frame, &send_len);
     FrameHeadInfo frame_head = create_default_frame_head(serial_num);
     UserDataHeadInfo user_head = create_user_data_head(DVS_INIT_CONNECT_OK,
@@ -1936,6 +1968,8 @@ static uint32_t USB_Run_Reply(uint8_t *data_in, uint32_t data_len, FrameHeadInfo
     (void)frame_head;
     (void)user_head;
 
+    /* 透传排障日志：确认 RUN(0x20001) 确实到达并处理（TX 忙时本条会被丢弃，无副作用） */
+    usb_printf("[Run] DVSARM_RUN received -> RUN_OK\r\n");
     return PackReplyWithoutDatas(DVSARM_RUN_OK);
 }
 // 处理PC->ARM的DVSARM_STOP事件
@@ -3070,12 +3104,25 @@ void on_frame(uint8_t *data, uint32_t len)
     // usb_printf("---------------------on_frame: %d %d \n", len, userDataHeadInfo->nDataLength);
 
     heart_recv_time = dwt_get_us();
+    bool frame_matched = false;
     for (uint8_t i = 0; i < sizeof(protocol_getdata) / sizeof(protocol_getdata[0]); i++)
     {
         if (userDataHeadInfo->nEventID == protocol_getdata[i].usb_frame_tag)
         {
+            frame_matched = true;
             protocol_getdata[i].usb_process_handle(userData, userDataHeadInfo->nDataLength, frameHeadInfo, userDataHeadInfo);
         }
+    }
+
+    /* 透传排障日志：未匹配任何 handler 的事件号。
+     * 若 PC 把 RUN(0x20001) 误改写为 V0 事件号(0x2001)等，会在这里现形
+     * （表现为"指令发了但设备无反应"）。PC 心跳 0x100B 无 handler，属正常噪音。 */
+    if (!frame_matched)
+    {
+        usb_printf("[on_frame] unhandled eventID=0x%08lX len=%d dest=%d\r\n",
+                   (unsigned long)userDataHeadInfo->nEventID,
+                   (int)userDataHeadInfo->nDataLength,
+                   (int)userDataHeadInfo->nDestinationID);
     }
 }
 
