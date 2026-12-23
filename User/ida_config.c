@@ -1159,6 +1159,25 @@ void WriteSubDevicelnfo_test(void)
  * @param   无
  * @retval  处理结果
  */
+/* RX 帧队列排空服务：主循环每轮调用；下载重发爆发期间 usb_processor 每 4 包
+ * 调用它让路——否则弱信号下爆发(24包×400ms超时≈10s)独占主循环，STOP/ACK 等
+ * 控制帧在 SPSC 队列干等（表现为：取消下载无响应、STOP_OK 迟到、重试 START 迟到）。 */
+static uint8_t *s_rx_frame_copy = NULL;
+
+void app_service_rx_frames(void)
+{
+    if (s_rx_frame_copy == NULL)
+        return;
+    uint32_t flen = 0;
+    while (SWR_PopFrame(&g_slidingWindow_receiver,
+                        s_rx_frame_copy,
+                        SWR_BUFFER_SIZE,
+                        &flen))
+    {
+        on_frame(s_rx_frame_copy, flen);
+    }
+}
+
 int8_t app_processor(void)
 {
     SlidingWindowReceiver_C receiver;
@@ -1197,6 +1216,7 @@ int8_t app_processor(void)
         usb_printf("Failed to allocate frame_copy buffer\n");
         return RET_ERROR;
     }
+    s_rx_frame_copy = frame_copy; /* 供 app_service_rx_frames 在重发爆发中让路调用 */
 
     while (1)
     {
@@ -1278,16 +1298,7 @@ int8_t app_processor(void)
         // ─── 最高优先级：接收到的完整协议帧（SPSC 队列排空）───
         // 帧已拷贝入 HyperRAM SPSC 队列（独立全局，与接收缓冲解耦），burst 期间
         // 多帧全部保留；主循环逐个取出处理。接收器结构体未改动。
-        {
-            uint32_t flen = 0;
-            while (SWR_PopFrame(&g_slidingWindow_receiver,
-                                frame_copy,
-                                SWR_BUFFER_SIZE,
-                                &flen))
-            {
-                on_frame(frame_copy, flen);
-            }
-        }
+        app_service_rx_frames();
 
         USB_Display_All(g_IdaSystemStatus.st_dev_run.run_flag);
 

@@ -71,6 +71,9 @@ static uint32_t USB_SubDevId_Update(uint8_t *data_in, uint32_t data_len, FrameHe
 
 static uint32_t USB_GetFilelist(uint8_t *data_in, uint32_t data_len, FrameHeadInfo *frame_head, UserDataHeadInfo *user_head);
 static uint32_t USB_DeleteFile(uint8_t *data_in, uint32_t data_len, FrameHeadInfo *frame_head, UserDataHeadInfo *user_head);
+/* ida_config.c：RX 帧队列排空——下载重发爆发期间让路用，保证 STOP/ACK 及时 */
+extern void app_service_rx_frames(void);
+
 static uint32_t USB_DownloadFileStart(uint8_t *data_in, uint32_t data_len, FrameHeadInfo *frame_head, UserDataHeadInfo *user_head);
 static uint32_t USB_DownloadFileStop(uint8_t *data_in, uint32_t data_len, FrameHeadInfo *frame_head, UserDataHeadInfo *user_head);
 static uint32_t USB_DownloadFileDataAck(uint8_t *data_in, uint32_t data_len, FrameHeadInfo *frame_head, UserDataHeadInfo *user_head);
@@ -2724,6 +2727,15 @@ static void USB_DownloadPoll(void)
         g_download_prefetch_valid = false; /* g_download_buf 将被重读覆盖 */
         for (uint32_t i = first_unacked; i < g_download_session.next_pack_index; ++i)
         {
+            /* 每 4 包向 RX 队列让路：弱信号下单包可达 400ms 超时，24 包爆发会独占
+             * 主循环 ~10s，STOP/ACK 在队列干等（取消无响应、STOP_OK/重试 START 迟到）。
+             * 让路后若 STOP 已处理(active=0)，立即中止爆发。 */
+            if ((i & 3U) == 0U)
+            {
+                app_service_rx_frames();
+                if (!g_download_session.active)
+                    break;
+            }
             if (f_lseek(&g_download_session.fil,
                         (FSIZE_t)i * g_download_session.pack_size) != FR_OK)
             {
