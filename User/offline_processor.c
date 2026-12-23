@@ -55,6 +55,7 @@ static void HandleRecordStart(uint8_t idx);
 static void HandleRecordEnd(uint8_t idx);
 static void HandleAcqStart(uint8_t idx, uint32_t elapsed_seconds);
 static void ExecuteScheduleAction(uint8_t idx, uint32_t elapsed_seconds);
+static void OfflineModeAbort(const char *reason);
 
 static FRESULT cache_write(FIL *fp, const void *data, uint32_t len);
 static FRESULT cache_flush(FIL *fp);
@@ -274,7 +275,19 @@ static uint32_t GetOfflineSampleRate(void)
 static void HandleRecordStart(uint8_t idx)
 {
     if (g_offline_record_fil.flag)
-        return;
+    {
+        if (g_IdaSystemStatus.st_dev_record.record_status == RECORD_RUN)
+        {
+            /* 已在记录中（重复的 Record_Start 项）：直接视为运行中 */
+            g_schedule_run_status[idx] = STATUS_ING;
+            return;
+        }
+        /* 残留句柄（上次写入错误只 f_close 未清 flag）：清理后重新创建 */
+        f_close(&g_offline_record_fil);
+        memset(&g_offline_record_fil, 0, sizeof(g_offline_record_fil));
+        s_write_cache_pos = 0;
+        g_IdaSystemStatus.st_dev_record.record_status = RECORD_IDLE;
+    }
 
     usb_printf("Record_Start\n");
 
@@ -312,6 +325,8 @@ static void HandleRecordStart(uint8_t idx)
     if (CreatOfflineRecordFile(file_num) != FR_OK)
     {
         usb_printf("Create file fail\n");
+        g_schedule_run_status[idx] = STATUS_END;
+        OfflineModeAbort("create record file failed");
         return;
     }
 
@@ -324,7 +339,11 @@ static void HandleRecordStart(uint8_t idx)
 static void HandleRecordEnd(uint8_t idx)
 {
     if (g_IdaSystemStatus.st_dev_record.record_status != RECORD_RUN)
+    {
+        /* 未在记录（重复/迟到的 Record_End）：直接结束该调度项，避免 STATUS_NO 反复重入 */
+        g_schedule_run_status[idx] = STATUS_END;
         return;
+    }
 
     usb_printf("Record_End\n");
 
@@ -393,13 +412,21 @@ static void HandleAcqStart(uint8_t idx, uint32_t elapsed_seconds)
 
     uint32_t sample_rate = GetOfflineSampleRate();
 
-    usb_printf("sample_rate:%d", sample_rate);
+    usb_printf("sample_rate:%lu\r\n", (unsigned long)sample_rate);
 
     g_offline_sample_rate = (float)sample_rate;
 
     // ------------------------启动采集----------------------------------
 
-    if (sample_rate > 0)
+    if (sample_rate == 0U)
+    {
+        usb_printf("[Offline ACQ_Start] sample rate %.1f Hz not in table, abort offline\r\n",
+                   (double)g_offline_chCfgHeader.fHardwareSampleRate);
+        g_schedule_run_status[idx] = STATUS_END;
+        OfflineModeAbort("invalid sample rate");
+        return;
+    }
+
     {
         uint32_t requested_rate = sample_rate;
         AdcCollectMode mode;
@@ -407,9 +434,11 @@ static void HandleAcqStart(uint8_t idx, uint32_t elapsed_seconds)
         sample_rate = AdcCollectorMatchSampleRate(sample_rate, enabled_cnt);
         if (sample_rate == 0U)
         {
-            usb_printf("ACQ_Start: rejected, enable_cnt=%u requested=%lu exceeds mode budget\n",
+            usb_printf("[Offline ACQ_Start] rejected: enable_cnt=%u requested=%lu exceeds mode budget\r\n",
                        (unsigned int)enabled_cnt,
                        (unsigned long)requested_rate);
+            g_schedule_run_status[idx] = STATUS_END;
+            OfflineModeAbort("sample rate/channel budget exceeded");
             return;
         }
 
@@ -462,6 +491,21 @@ static void HandleAcqStart(uint8_t idx, uint32_t elapsed_seconds)
     }
 }
 
+/* 把指定类型的运行中调度项标记为结束。
+ * 用于 Record_End / ACQ_Stop 显式结束时，避免对应的 Record_Start / ACQ_Start
+ * 因 param1=0（无自动时长）永远停留在 STATUS_ING，导致计划无法收尾、离线模式无法退出。 */
+static void OfflineEndActiveItems(int action_type)
+{
+    for (uint8_t i = 0; i < g_offline_GlobalParam.nScheduleCount; i++)
+    {
+        if ((g_offline_ScheduleParam[i].nType == action_type) &&
+            (g_schedule_run_status[i] == STATUS_ING))
+        {
+            g_schedule_run_status[i] = STATUS_END;
+        }
+    }
+}
+
 static void ExecuteScheduleAction(uint8_t idx, uint32_t elapsed_seconds)
 {
     switch (g_offline_ScheduleParam[idx].nType)
@@ -473,6 +517,8 @@ static void ExecuteScheduleAction(uint8_t idx, uint32_t elapsed_seconds)
 
     case Record_End:
         HandleRecordEnd(idx);
+        OfflineEndActiveItems(Record_Start);
+        g_schedule_run_status[idx] = STATUS_END;
         break;
 
     case ACQ_Start:
@@ -487,10 +533,15 @@ static void ExecuteScheduleAction(uint8_t idx, uint32_t elapsed_seconds)
             AdcCollectorContrl(0);
         }
 
+        OfflineEndActiveItems(ACQ_Start);
         g_schedule_run_status[idx] = STATUS_END;
         break;
 
     default:
+        /* 未实现/未知动作：标记结束，避免 STATUS_NO 每圈反复执行、计划永远不结束 */
+        usb_printf("[Offline] unsupported schedule action type=%d (idx=%u), skipped\r\n",
+                   g_offline_ScheduleParam[idx].nType, (unsigned int)idx);
+        g_schedule_run_status[idx] = STATUS_END;
         break;
     }
 }
@@ -505,7 +556,46 @@ typedef enum
 } OfflineCfgErrType;
 
 #define CFG_RETRY_INTERVAL_MS (5000U) /* 两次重试间最小间隔 */
-#define CFG_RETRY_MAX (3U)            /* 最多重试次数，超出后进入永久等待 */
+#define CFG_RETRY_MAX (3U)            /* 最多重试次数，超出后退出离线模式 */
+
+/* 退出离线模式并恢复运行状态。
+ * 用于配置缺失/校验失败、调度动作执行失败、记录写入错误等异常路径，
+ * 避免 g_offline_mode / start_flag 一直保持 1 导致设备卡在离线态：
+ * USB 在线配置被拒、数据不显示、必须断电重启才能恢复。 */
+static void OfflineModeAbort(const char *reason)
+{
+    uint8_t record_status = g_IdaSystemStatus.st_dev_record.record_status;
+
+    if (g_IdaSystemStatus.st_dev_run.run_flag)
+    {
+        g_IdaSystemStatus.st_dev_run.run_flag = 0;
+        AdcCollectorContrl(0);
+    }
+    AdcCbClear();
+
+    if (record_status == RECORD_RUN)
+    {
+        g_IdaSystemStatus.st_dev_record.record_status = RECORD_STOP;
+        OfflineDatasRecord(); /* 刷缓存、回写文件头、关闭文件并置 RECORD_IDLE */
+    }
+    else if ((record_status == RECORD_ERROR) || (g_offline_record_fil.flag != 0))
+    {
+        if (g_offline_record_fil.flag != 0)
+        {
+            f_close(&g_offline_record_fil);
+        }
+        memset(&g_offline_record_fil, 0, sizeof(g_offline_record_fil));
+        s_write_cache_pos = 0;
+        g_IdaSystemStatus.st_dev_record.record_status = RECORD_IDLE;
+    }
+
+    g_IdaSystemStatus.st_dev_offline.start_flag = 0;
+    g_IdaSystemStatus.st_dev_offline.event_flag = 0;
+    g_IdaSystemStatus.st_dev_offline.run_status = 0;
+    g_offline_mode = 0;
+
+    usb_printf("[Offline] exit offline mode: %s\r\n", reason);
+}
 
 void offline_processor(uint8_t mode)
 {
@@ -580,25 +670,16 @@ void offline_processor(uint8_t mode)
     {
         uint32_t now_ms = HAL_GetTick();
 
-        /* 上次已失败，判断是否需要等待或永久挂起 */
+        /* 上次已失败：超过最大重试次数则退出离线模式、恢复在线待机；
+         * 否则等待重试间隔后重试（保留 SD/eMMC 上电未就绪的容错）。 */
         if (s_cfg_err_type != CFG_ERR_NONE)
         {
             if (s_cfg_retry_cnt >= CFG_RETRY_MAX)
             {
-                /* 超过最大重试次数：每 30s 打印一次提示，停止 IO */
-                static uint32_t last_warn_ms = 0;
-                if ((now_ms - last_warn_ms) >= 30000U)
-                {
-                    last_warn_ms = now_ms;
-                    if (s_cfg_err_type == CFG_ERR_NO_FILE)
-                        usb_printf("[Offline] Waiting for config '%s'."
-                                   " Please upload it via USB.\n",
-                                   OFFLINE_SCHEDULE_FILE);
-                    else
-                        usb_printf("[Offline] Config invalid (err=%d)."
-                                   " Please re-upload a valid config file.\n",
-                                   (int)s_cfg_err_type);
-                }
+                usb_printf("[Offline] Config load failed (err=%d, retries=%u),"
+                           " exit offline mode\r\n",
+                           (int)s_cfg_err_type, s_cfg_retry_cnt);
+                OfflineModeAbort("offline config unavailable");
                 return;
             }
 
@@ -712,6 +793,12 @@ void offline_processor(uint8_t mode)
         {
             ExecuteScheduleAction(i, elapsed_seconds);
 
+            /* 动作失败可能已退出离线模式：立即停止本轮调度，避免继续执行后续项 */
+            if (g_offline_mode == 0U)
+            {
+                return;
+            }
+
             // if (*status == STATUS_NO)
             //     *status = STATUS_ING;
 
@@ -733,25 +820,35 @@ void offline_processor(uint8_t mode)
                 if (g_offline_ScheduleParam[i].nType == Record_Start)
                 {
                     HandleRecordEnd(i);
-
-                    g_offline_mode = 0;
-
                     usb_printf("Offline schedule Record_Start %d ended (Record_End)\n", i);
                 }
 
                 if (g_offline_ScheduleParam[i].nType == ACQ_Start)
                 {
-                    // 离线计划结束时
-
-                    g_IdaSystemStatus.st_dev_offline.start_flag = 0;
                     g_IdaSystemStatus.st_dev_run.run_flag = 0;
                     AdcCollectorContrl(0);
-
-                    g_offline_mode = 0;
-
-                    usb_printf("Offline schedule ACQ_Start %d ended (Record_End)\n", i);
+                    usb_printf("Offline schedule ACQ_Start %d ended\r\n", i);
                 }
             }
+        }
+    }
+
+    /* 所有调度项执行完毕：统一退出离线模式，避免 start_flag / g_offline_mode 残留 */
+    if (g_offline_GlobalParam.nScheduleCount > 0U)
+    {
+        uint8_t all_end = 1U;
+        for (uint8_t i = 0; i < g_offline_GlobalParam.nScheduleCount; i++)
+        {
+            if (g_schedule_run_status[i] != STATUS_END)
+            {
+                all_end = 0U;
+                break;
+            }
+        }
+        if (all_end)
+        {
+            OfflineModeAbort("schedule finished");
+            return;
         }
     }
 
@@ -766,6 +863,13 @@ void offline_processor(uint8_t mode)
         {
             OfflineDatasRecord();
         }
+    }
+
+    /* 记录写入错误：退出离线模式，避免停在“看似运行、实际无数据”的离线态 */
+    if (g_IdaSystemStatus.st_dev_record.record_status == RECORD_ERROR)
+    {
+        usb_printf("[Offline] record write error, exit offline mode\r\n");
+        OfflineModeAbort("record write error");
     }
 }
 
@@ -1130,6 +1234,7 @@ static void OfflineDatasRecord(void)
             cache_flush(&g_offline_record_fil); // ★ 先刷，尽量保留已有数据
             s_write_cache_pos = 0;
             f_close(&g_offline_record_fil);
+            memset(&g_offline_record_fil, 0, sizeof(g_offline_record_fil)); /* f_close 不清 flag，必须清零 */
             return;
         }
 
@@ -1142,6 +1247,7 @@ static void OfflineDatasRecord(void)
             cache_flush(&g_offline_record_fil); // ★ 先刷，尽量保留已有数据
             s_write_cache_pos = 0;
             f_close(&g_offline_record_fil);
+            memset(&g_offline_record_fil, 0, sizeof(g_offline_record_fil)); /* f_close 不清 flag，必须清零 */
             return;
         }
     }
