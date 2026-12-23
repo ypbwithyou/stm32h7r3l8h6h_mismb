@@ -2639,6 +2639,14 @@ static uint32_t g_download_prefetch_index;
 static bool g_download_prefetch_valid;
 static uint32_t g_download_retry_rounds;    /* 连续无 ACK 进展的重发轮数（收到新 ACK 即清零） */
 static uint32_t g_download_stop_resends;    /* active=2 阶段末包重发次数（收到 STOP 即清零） */
+/* 旧停等 PC 兼容：其 ACK 构造器丢弃包号参数（nParameters1 恒 0，无包身份信息）。
+ * 首个值 0 的 ACK 锁存 legacy 模式：窗口降为 1（在途单包时"任一 ACK=上一包已确认"
+ * 无歧义）、幂等推进（acked=next-1，重复 ACK 无害）、快速超时抵消旧 PC 高 ACK 丢包。
+ * 数据通道本身可靠（USB 链路 CRC / TCP），故"已发必达"成立，丢 ACK 只拖慢不丢数据。
+ * 新 PC 的 ACK 恒为 1..total，值 0 不可能出现——无误判风险。会话开始/结束复位。 */
+static bool g_download_legacy = false;
+#define DOWNLOAD_LEGACY_ACK_TIMEOUT_MS (300U) /* legacy: ACK 超时缩短，快速从丢 ACK 恢复 */
+#define DOWNLOAD_LEGACY_MAX_ROUNDS    (50U)   /* legacy: 重发上限放宽，死链路 ~15s 仍中止 */
 
 /* 会话自中止：PC 取消/掉线导致长时间无 ACK 进展时，MCU 主动关闭会话并停止发送。
  * 正常路径仍由 PC 发 DVS_FILE_DOWNLOAD_STOP 结束会话，这里是兜底。 */
@@ -2657,6 +2665,7 @@ static void download_session_abort(const char *reason)
     g_download_retry_rounds = 0;
     g_download_stop_resends = 0;
     g_download_prefetch_valid = false;
+    g_download_legacy = false;
 }
 
 /* 组包并发送第 index0 包(0基) */
@@ -2706,12 +2715,16 @@ static void download_prefetch_next(void)
  * 重发有上限：超过上限说明 PC 侧已无活跃会话（取消下载/掉线），自中止会话停止发送。 */
 static void USB_DownloadPoll(void)
 {
+    const uint32_t ack_timeout_ms = g_download_legacy ? DOWNLOAD_LEGACY_ACK_TIMEOUT_MS
+                                                      : DOWNLOAD_ACK_TIMEOUT_MS;
+    const uint32_t max_rounds = g_download_legacy ? DOWNLOAD_LEGACY_MAX_ROUNDS
+                                                  : DOWNLOAD_MAX_RETRY_ROUNDS;
     if ((g_download_session.active == 1U) &&
         (g_download_session.next_pack_index >
          (g_download_session.acked_index + 1U)) &&
-        ((HAL_GetTick() - g_download_last_progress_tick) > DOWNLOAD_ACK_TIMEOUT_MS))
+        ((HAL_GetTick() - g_download_last_progress_tick) > ack_timeout_ms))
     {
-        if (++g_download_retry_rounds > DOWNLOAD_MAX_RETRY_ROUNDS)
+        if (++g_download_retry_rounds > max_rounds)
         {
             download_session_abort("ACK timeout, no progress");
             return;
@@ -2722,7 +2735,7 @@ static void USB_DownloadPoll(void)
                    (unsigned long)(first_unacked + 1U),
                    (unsigned long)g_download_session.next_pack_index,
                    (unsigned long)g_download_retry_rounds,
-                   (unsigned long)DOWNLOAD_MAX_RETRY_ROUNDS);
+                   (unsigned long)max_rounds);
 
         g_download_prefetch_valid = false; /* g_download_buf 将被重读覆盖 */
         for (uint32_t i = first_unacked; i < g_download_session.next_pack_index; ++i)
@@ -2792,7 +2805,8 @@ static void download_window_pump(void)
     while ((g_download_session.active == 1U) &&
            (g_download_session.next_pack_index < g_download_session.total_packs) &&
            ((g_download_session.next_pack_index -
-             (g_download_session.acked_index + 1U)) < DOWNLOAD_WINDOW_PACKS))
+             (g_download_session.acked_index + 1U)) <
+            (g_download_legacy ? 1U : DOWNLOAD_WINDOW_PACKS)))
     {
         const uint32_t index0 = g_download_session.next_pack_index;
         UINT br = 0;
@@ -2929,6 +2943,7 @@ static uint32_t USB_DownloadFileStart(uint8_t *data_in, uint32_t data_len, Frame
     }
 
     /* 初始化会话 */
+    g_download_legacy = false; /* 新会话复位 legacy 锁存（首个值 0 ACK 再检测） */
     g_download_session.active = 1;
     g_download_session.session_id = HAL_GetTick();
     g_download_session.total_size = file_size;
@@ -3007,8 +3022,26 @@ static uint32_t USB_DownloadFileDataAck(uint8_t *data_in, uint32_t data_len, Fra
     const uint32_t pack_index_1base = (uint32_t)user_head->nParameters1;
     const int32_t result = user_head->nParameters0;
 
-    if ((pack_index_1base == 0U) ||
-        (pack_index_1base > g_download_session.total_packs))
+    if (pack_index_1base == 0U)
+    {
+        /* 旧停等 PC：ACK 无包身份（构造器丢弃参数，nParameters1 恒 0）。
+         * 锁存 legacy 模式并按"最后已发那包已确认"幂等推进——数据链路可靠，
+         * 重复 ACK 无害、丢失由 300ms 快速重发兜底。 */
+        if (!g_download_legacy)
+        {
+            g_download_legacy = true;
+            usb_printf("[Download] legacy PC detected (ACK index 0) -> stop-and-wait mode\r\n");
+        }
+        if (g_download_session.next_pack_index > 0U)
+        {
+            g_download_session.acked_index = g_download_session.next_pack_index - 1U;
+            g_download_last_progress_tick = HAL_GetTick();
+            g_download_retry_rounds = 0;
+        }
+        download_window_pump();
+        return 0;
+    }
+    if (pack_index_1base > g_download_session.total_packs)
     {
         usb_printf("[Download] ACK index out of range: %lu\r\n",
                    (unsigned long)pack_index_1base);
@@ -3061,6 +3094,10 @@ static uint32_t USB_DownloadFileStop(uint8_t *data_in, uint32_t data_len, FrameH
 
     int32_t ret = 0;
 
+    /* 到达即记录（含无会话情形）：完成握手丢帧排查用 */
+    usb_printf("[Download] STOP received (active=%u)\r\n",
+               (unsigned)g_download_session.active);
+    g_download_legacy = false; /* 会话结束，复位 legacy 锁存 */
     if (g_download_session.active)
     {
         f_close(&g_download_session.fil);
