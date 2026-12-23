@@ -2899,21 +2899,39 @@ static uint32_t USB_DownloadFileStart(uint8_t *data_in, uint32_t data_len, Frame
     if (total_packs == 0)
         total_packs = 1;
 
+    /* 断点续传：START.nParameters0 = 续传包号(0基；0/缺省=全新下载，兼容老 PC)。
+     * 续传点 >= 总包数(文件被覆盖/缩小) → 返回 -4，PC 删记录后回退全新下载。 */
+    const uint32_t resume_pack = (uint32_t)user_head->nParameters0;
+    uint32_t resume_from = 0;
+    if (resume_pack > 0U)
+    {
+        if (resume_pack >= total_packs)
+        {
+            usb_printf("[Download] resume pack %lu invalid (total=%lu)\r\n",
+                       (unsigned long)resume_pack, (unsigned long)total_packs);
+            f_close(&g_download_session.fil);
+            ret = -4;
+            goto send_start_reply;
+        }
+        resume_from = resume_pack;
+    }
+
     /* 初始化会话 */
     g_download_session.active = 1;
     g_download_session.session_id = HAL_GetTick();
     g_download_session.total_size = file_size;
     g_download_session.total_packs = total_packs;
     g_download_session.pack_size = pack_size;
-    g_download_session.next_pack_index = 0;
-    g_download_session.acked_index = DOWNLOAD_ACK_NONE;
-    g_download_session.bytes_sent = 0;
+    g_download_session.next_pack_index = resume_from;
+    g_download_session.acked_index =
+        (resume_from == 0U) ? DOWNLOAD_ACK_NONE : (resume_from - 1U);
+    g_download_session.bytes_sent = resume_from * pack_size;
     strncpy(g_download_session.file_path, file_path,
             sizeof(g_download_session.file_path) - 1);
 
-    usb_printf("[Download] Session started: path=%s size=%lu packs=%lu\r\n",
+    usb_printf("[Download] Session started: path=%s size=%lu packs=%lu resume_from=%lu\r\n",
                g_download_session.file_path,
-               file_size, total_packs);
+               file_size, total_packs, (unsigned long)resume_from);
 
     ret = 0; /* 成功 */
 
@@ -2925,6 +2943,9 @@ static uint32_t USB_DownloadFileStart(uint8_t *data_in, uint32_t data_len, Frame
     reply_user_head.nDataLength = 0;
     reply_user_head.nNanoSecond = SoftTimeGetEpochNanosecond();
     reply_user_head.nParameters0 = ret; /* 0=成功, 负数=错误码 */
+    /* 续传校验回显：PC 与本地记录比对（文件大小+包大小），不一致则放弃续传转全新 */
+    reply_user_head.nParameters1 = (int32_t)file_size;
+    reply_user_head.nParameters2 = (int32_t)pack_size;
 
     pack_data(NULL, 0, &reply_user_head, &reply_frame_head, &packet_len);
 
